@@ -566,7 +566,7 @@ test_yuppssh_help_lists_helpers_and_their_notes() {
   load_conf
   local out=$(yuppssh --help)
   local name
-  for name in code gui vpn browser share proxy-shell; do
+  for name in code gui vpn browser share proxy-shell port time pcap mount; do
     [[ $out == *$'\n'"  $name "* ]] || fail "$name not listed: $out"
   done
   [[ $out == *'--xpra-keep  xpra session'* ]] || fail "no yuppssh-gui notes"
@@ -592,7 +592,7 @@ test_yuppssh_unknown_subcommand() {
 test_helpers_show_their_notes_on_help() {
   load_conf
   local name
-  for name in code gui vpn browser share proxy-shell; do
+  for name in code gui vpn browser share proxy-shell port time pcap mount; do
     [[ $(yuppssh-$name --help) == "yuppssh-$name "*' - '* ]] || fail "$name --help: $(yuppssh-$name --help)"
   done
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
@@ -707,7 +707,7 @@ HOME='$SANDBOX'/remote /bin/sh -c "$last"'
   for t in apt curl git; do
     stub_cmd $t "echo \"$t \$* https_proxy=\${https_proxy:-}\""
   done
-  for t in sh bash mktemp mkdir chmod ln rm sed env dirname grep cat sleep ls; do
+  for t in sh bash mktemp mkdir chmod ln rm sed env dirname grep cat sleep ls date; do
     /bin/ln -sf ${commands[$t]:-/bin/$t} $STUB_BIN/$t
   done
   /bin/mkdir -p $SANDBOX/remote
@@ -786,6 +786,272 @@ test_proxy_shell_usage_and_missing_gost() {
   yuppssh-proxy-shell 2>/dev/null; assert_eq $? 2 "no host"
   yuppssh-proxy-shell -p x box 2>/dev/null; assert_eq $? 2 "bad port"
   yuppssh-proxy-shell box 2>/dev/null; assert_eq $? 127 "no gost"
+}
+
+# yuppssh-port: ssh's stub logs its arguments; `-O check` succeeds once
+# $SANDBOX/up exists; a command with `ss -Hltnp` prints $SANDBOX/ss.out.
+stub_port() {
+  stub_cmd ssh 'echo "$*" >> '$SANDBOX'/ssh.log
+case " $* " in
+  *" -O check "*) [ -e '$SANDBOX'/up ] ;;
+  *" -fN "*) [ ! -e '$SANDBOX'/ssh-fails ] ;;
+  *"ss -Hltnp"*) cat '$SANDBOX'/ss.out ;;
+esac'
+  stub_cmd xdg-open 'echo "$*" > '$SANDBOX'/open.log'
+  /bin/ln -sf /bin/cat $STUB_BIN/cat
+}
+
+test_port_forwards_and_prints_url() {
+  load_conf --no-stubs
+  stub_port
+  local out
+  out=$(yuppssh-port -o me@box 8080 -J jump) || fail "failed"
+  assert_eq "${${(f)"$(<$SANDBOX/ssh.log)"}[-1]}" \
+    "-fN -M -S $SANDBOX/yuppssh-port-8080.sock -o ExitOnForwardFailure=yes -L 127.0.0.1:8080:localhost:8080 -J jump me@box" ssh
+  [[ $out == *"me@box:8080 is at http://localhost:8080"* ]] || fail "out: $out"
+  assert_eq "$(<$SANDBOX/yuppssh-port-8080.info)" "me@box:8080" info
+  zmodload zsh/zselect; zselect -t 20
+  assert_eq "$(<$SANDBOX/open.log)" "http://localhost:8080" browser
+}
+
+test_port_low_ports_and_local_option() {
+  load_conf --no-stubs
+  stub_port
+  yuppssh-port box 80 >/dev/null || fail "80"
+  [[ $(<$SANDBOX/ssh.log) == *"-L 127.0.0.1:10080:localhost:80 box"* ]] || fail "80: $(<$SANDBOX/ssh.log)"
+  yuppssh-port -L 9999 box 3000 >/dev/null || fail "-L"
+  [[ $(<$SANDBOX/ssh.log) == *"-L 127.0.0.1:9999:localhost:3000 box"* ]] || fail "-L: $(<$SANDBOX/ssh.log)"
+}
+
+test_port_reuses_lists_and_closes() {
+  load_conf --no-stubs
+  stub_port
+  : >| $SANDBOX/yuppssh-port-8080.sock
+  print box:8080 >| $SANDBOX/yuppssh-port-8080.info
+  : >| $SANDBOX/up
+  local out=$(yuppssh-port box 8080)
+  [[ $out == *"already a tunnel (box:8080)"* ]] || fail "reuse: $out"
+  [[ $(<$SANDBOX/ssh.log) != *-fN* ]] || fail "second tunnel"
+  assert_eq "$(yuppssh-port)" "localhost:8080  box:8080" list
+  out=$(yuppssh-port -k 8080)
+  [[ $out == "yuppssh-port: closed localhost:8080 (box:8080)" ]] || fail "close: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-S $SANDBOX/yuppssh-port-8080.sock -O exit"* ]] || fail "no exit"
+}
+
+test_port_nothing_open() {
+  load_conf --no-stubs
+  stub_port
+  yuppssh-port 2>/dev/null; assert_eq $? 1 list
+  yuppssh-port -k 2>/dev/null; assert_eq $? 1 close
+}
+
+test_port_failed_forward() {
+  load_conf --no-stubs
+  stub_port
+  : >| $SANDBOX/ssh-fails
+  local err=$(yuppssh-port box 8080 2>&1)
+  [[ $err == *"forward to box:8080 failed (localhost:8080 in use? try -L)"* ]] || fail "err: $err"
+  [[ ! -e $SANDBOX/yuppssh-port-8080.info ]] || fail "info left"
+}
+
+# Without fzf on a terminal the ports are listed, one row per port.
+test_port_lists_host_ports_without_a_terminal() {
+  load_conf --no-stubs
+  stub_port
+  print -r -- 'LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:(("python3",pid=7,fd=3))
+LISTEN 0 4096 [::]:8080 [::]:* users:(("python3",pid=7,fd=4))
+LISTEN 0 128 127.0.0.1:631 0.0.0.0:*
+LISTEN 0 128 10.0.0.5:9000 0.0.0.0:* users:(("node",pid=9,fd=5))' >| $SANDBOX/ss.out
+  local out
+  out=$(yuppssh-port box </dev/null)
+  assert_eq $? 1 status
+  local -a l=(${(f)out})
+  assert_eq "$l[1]" "ports listening on box (yuppssh-port box PORT):"
+  assert_eq "${(F)l[2,-1]}" "$(printf '%-6s %-22s %s\n' 631 127.0.0.1 - 8080 0.0.0.0 python3 9000 10.0.0.5 node)"
+}
+
+test_port_usage() {
+  load_conf --no-stubs
+  stub_port
+  yuppssh-port box web 2>/dev/null; assert_eq $? 2 "bad port"
+  yuppssh-port -L x box 80 2>/dev/null; assert_eq $? 2 "bad -L"
+}
+
+# yuppssh-time: ssh's stub answers `date +%s` with this machine's time plus
+# $SANDBOX/offset and logs the -t command.
+stub_time() {
+  stub_cmd ssh 'case " $* " in
+  *" -t "*) echo "$*" >> '$SANDBOX'/ssh-t.log ;;
+  *) echo $(( $(/bin/date +%s) + $(cat '$SANDBOX'/offset) )) ;;
+esac'
+  /bin/ln -sf /bin/cat $STUB_BIN/cat
+}
+
+test_time_sets_clock_by_the_measured_offset() {
+  load_conf --no-stubs
+  stub_time
+  print -- -300 >| $SANDBOX/offset
+  local out=$(yuppssh-time me@box -p 2222)
+  [[ $out == *"me@box is "(299|300|301)"s behind"* ]] || fail "out: $out"
+  local log=$(<$SANDBOX/ssh-t.log)
+  [[ $log == "-t -p 2222 me@box sudo date -s \"@\$(( \$(date +%s) - (-"(299|300|301)") ))\""* ]] || fail "ssh: $log"
+  [[ $log == *"sudo hwclock -w"* ]] || fail "no hwclock: $log"
+}
+
+test_time_right_clock_left_alone() {
+  load_conf --no-stubs
+  stub_time
+  print 0 >| $SANDBOX/offset
+  [[ $(yuppssh-time box) == *"clock is right"* ]] || fail "not right"
+  [[ ! -e $SANDBOX/ssh-t.log ]] || fail "set the clock"
+}
+
+# The proxy shell's banner warns about a wrong clock; yuppssh-time there
+# uses the offset measured at login.
+test_proxy_shell_warns_about_clock() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  /bin/rm -f $STUB_BIN/date
+  stub_cmd date 'if [ "$1" = +%s ]; then echo $(( $(/bin/date +%s) - 7200 )); else echo "date $*"; fi'
+  local out
+  out=$(print -l 'yuppssh-time' 'echo OFF=$_yp_offset' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"clock: "(7199|7200|7201)"s behind "*"; HTTPS will fail. yuppssh-time sets it from"* ]] || fail "banner: $out"
+  [[ $out == *"date -s @"* ]] || fail "no date -s: $out"
+  [[ $out == *"OFF=0"* ]] || fail "offset not reset: $out"
+}
+
+test_proxy_shell_right_clock_no_warning() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  local out=$(print exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out != *"clock:"* ]] || fail "warned: $out"
+}
+
+# yuppssh-pcap: ssh's stub answers the sudo probe with $SANDBOX/probe and
+# runs the capture command with sh; tcpdump's stub prints its arguments.
+stub_pcap() {
+  stub_cmd ssh 'n=$#; i=0; last=; args=
+for a; do i=$((i+1)); if [ $i -lt $n ]; then args="$args $a"; else last=$a; fi; done
+case $last in
+  *"echo password"*) cat '$SANDBOX'/probe 2>/dev/null ;;
+  *) echo "${args# }" > '$SANDBOX'/ssh.log; cat > '$SANDBOX'/stdin; SSH_CONNECTION="1.2.3.4 5555 10.0.0.2 22" /bin/sh -c "$last" ;;
+esac'
+  stub_cmd tcpdump 'echo "tcpdump $*"'
+  stub_cmd id 'echo 0'
+  /bin/ln -sf /bin/cat $STUB_BIN/cat
+  /bin/ln -sf /bin/sh $STUB_BIN/sh
+  /bin/ln -sf /bin/sleep $STUB_BIN/sleep
+}
+
+test_pcap_writes_file_without_own_session() {
+  load_conf --no-stubs
+  stub_pcap
+  yuppssh-pcap -i eth0 -w $SANDBOX/c.pcap me@box port 80 or port 443 -- -J jump 2>/dev/null || fail "failed"
+  assert_eq "$(<$SANDBOX/c.pcap)" \
+    "tcpdump -U -n -s 0 -i eth0 -w - (port 80 or port 443) and not (host 1.2.3.4 and tcp port 5555)"
+  assert_eq "$(<$SANDBOX/ssh.log)" "-J jump me@box" ssh
+}
+
+test_pcap_no_filter_and_default_file() {
+  load_conf --no-stubs
+  stub_pcap
+  unset DISPLAY WAYLAND_DISPLAY
+  cd $SANDBOX
+  local err=$(yuppssh-pcap box 2>&1)
+  local -a f=($SANDBOX/box-<->-<->.pcap(N))
+  (( $#f == 1 )) || { fail "no file: $err"; return }
+  assert_eq "$(<$f[1])" "tcpdump -U -n -s 0 -i any -w - not (host 1.2.3.4 and tcp port 5555)"
+  [[ $err == *"capturing on box (any) into box-"*".pcap; Ctrl-C stops"* ]] || fail "err: $err"
+}
+
+test_pcap_streams_to_wireshark() {
+  load_conf --no-stubs
+  stub_pcap
+  stub_cmd wireshark 'echo "$*" > '$SANDBOX'/ws.args; cat > '$SANDBOX'/ws.in'
+  DISPLAY=:0
+  yuppssh-pcap box 2>/dev/null
+  assert_eq "$(<$SANDBOX/ws.args)" "-k -i -" args
+  [[ $(<$SANDBOX/ws.in) == "tcpdump -U -n -s 0 -i any -w - "* ]] || fail "stream: $(<$SANDBOX/ws.in)"
+}
+
+test_pcap_without_tcpdump() {
+  load_conf --no-stubs
+  stub_pcap
+  /bin/rm $STUB_BIN/tcpdump
+  rehash
+  local err=$(yuppssh-pcap -w - box 2>&1 >/dev/null)
+  [[ $err == *"yuppssh-pcap: no tcpdump on box"* ]] || fail "err: $err"
+}
+
+test_pcap_usage() {
+  load_conf --no-stubs
+  yuppssh-pcap 2>/dev/null; assert_eq $? 2
+}
+
+# yuppssh-mount: findmnt's stub prints $SANDBOX/mounts; sshfs and fusermount3
+# log their arguments; stat fails for dirs listed in $SANDBOX/stale.
+stub_mount() {
+  stub_cmd findmnt 'cat '$SANDBOX'/mounts 2>/dev/null'
+  stub_cmd sshfs 'echo "sshfs $*" >> '$SANDBOX'/mount.log'
+  stub_cmd fusermount3 'echo "fusermount3 $*" >> '$SANDBOX'/mount.log'
+  stub_cmd timeout 'shift; exec "$@"'
+  stub_cmd stat 'for a; do :; done; ! grep -qxF -- "$a" '$SANDBOX'/stale 2>/dev/null'
+  local t
+  for t in cat grep mkdir rmdir; do /bin/ln -sf ${commands[$t]:-/bin/$t} $STUB_BIN/$t; done
+  export YUPPSSH_MNT=$SANDBOX/mnt
+}
+
+typeset -g SSHFS_OPTS='-o ControlMaster=no,ControlPath=none -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3 -o idmap=user,auto_cache,Compression=no'
+
+test_mount_home_and_path() {
+  load_conf --no-stubs
+  stub_mount
+  local out=$(yuppssh-mount me@box -p 2222)
+  [[ $out == *"me@box:~ at $SANDBOX/mnt/box; \`yuppssh-mount -k box\`"* ]] || fail "out: $out"
+  yuppssh-mount box /var/log/ >/dev/null
+  assert_eq "$(<$SANDBOX/mount.log)" "sshfs me@box: $SANDBOX/mnt/box $SSHFS_OPTS -p 2222
+sshfs box:/var/log/ $SANDBOX/mnt/box-log $SSHFS_OPTS"
+  [[ -d $SANDBOX/mnt/box-log ]] || fail "no dir"
+}
+
+test_mount_already_mounted_and_stale() {
+  load_conf --no-stubs
+  stub_mount
+  /bin/mkdir -p $SANDBOX/mnt/box
+  print -r -- "box: $SANDBOX/mnt/box" >| $SANDBOX/mounts
+  [[ $(yuppssh-mount box) == *"already mounted at $SANDBOX/mnt/box" ]] || fail "not reused"
+  [[ ! -e $SANDBOX/mount.log ]] || fail "mounted again"
+  print -r -- $SANDBOX/mnt/box >| $SANDBOX/stale
+  [[ $(yuppssh-mount box) == *"stale mount at $SANDBOX/mnt/box; remounting"* ]] || fail "not stale"
+  assert_eq "$(<$SANDBOX/mount.log)" "fusermount3 -u -- $SANDBOX/mnt/box
+sshfs box: $SANDBOX/mnt/box $SSHFS_OPTS"
+}
+
+test_mount_lists_and_unmounts() {
+  load_conf --no-stubs
+  stub_mount
+  /bin/mkdir -p $SANDBOX/mnt/box $SANDBOX/mnt/pi-log
+  print -r -- "box: $SANDBOX/mnt/box
+pi:/var/log $SANDBOX/mnt/pi-log
+other:/x /media/other" >| $SANDBOX/mounts
+  print -r -- $SANDBOX/mnt/pi-log >| $SANDBOX/stale
+  assert_eq "$(yuppssh-mount)" "$SANDBOX/mnt/box  box:
+$SANDBOX/mnt/pi-log  pi:/var/log  (stale: yuppssh-mount -k pi-log)" list
+  yuppssh-mount -k pi >/dev/null || fail "-k pi"
+  assert_eq "$(<$SANDBOX/mount.log)" "fusermount3 -u -- $SANDBOX/mnt/pi-log" "-k pi"
+  [[ ! -d $SANDBOX/mnt/pi-log ]] || fail "dir left"
+  yuppssh-mount -k >/dev/null
+  [[ $(<$SANDBOX/mount.log) == *$'\n'"fusermount3 -u -- $SANDBOX/mnt/box"$'\n'* ]] || fail "-k all: $(<$SANDBOX/mount.log)"
+  [[ $(<$SANDBOX/mount.log) != */media/other* ]] || fail "unmounted a mount it doesn't own"
+}
+
+test_mount_nothing_and_no_sshfs() {
+  load_conf --no-stubs
+  stub_mount
+  yuppssh-mount 2>/dev/null; assert_eq $? 1 "nothing"
+  /bin/rm $STUB_BIN/sshfs
+  rehash
+  yuppssh-mount box 2>/dev/null; assert_eq $? 127 "no sshfs"
 }
 
 test_zc_docker_ssh_runs_command_in_container() {

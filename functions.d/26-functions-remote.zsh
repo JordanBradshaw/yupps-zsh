@@ -521,7 +521,8 @@ function yuppssh-proxy-shell() {
         print -u2 "yuppssh-proxy-shell: missing $_zc_remote_proxy"
         return 1
     }
-    rc=${${rc//@PORT@/$port}//@ORIGIN@/${HOST%%.*}} wrap=${wrap//@PORT@/$port}
+    zmodload -F zsh/datetime p:EPOCHSECONDS
+    rc=${${${rc//@PORT@/$port}//@ORIGIN@/${HOST%%.*}}//@NOW@/$EPOCHSECONDS} wrap=${wrap//@PORT@/$port}
     # Run by sh on HOST: the files in a temp dir, links for the tools HOST
     # has, then the shell; the dir goes when it ends, however it ends.
     local remote='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
@@ -567,4 +568,329 @@ function _zc_yuppssh_share_hints() {
     print -r -- "  undo docker (before stopping the share):"
     print -r -- "    sudo rm $dropin && sudo systemctl daemon-reload && sudo systemctl restart docker"
     print -r -- "stop: $3"
+}
+
+##? yuppssh-port [-L LOCAL] [-o] [user@]HOST [PORT] [SSH_ARGS...] - reach a port on HOST (a web UI, an API) at localhost here, over ssh -L
+##? Without PORT, lists what listens on HOST and picks with fzf.
+##? -L  local port (default PORT, or 10000+PORT below 1024)
+##? -o  open http://localhost:LOCAL in the browser
+##? A tunnel already on LOCAL is left as is. `yuppssh-port` lists the tunnels;
+##? `yuppssh-port -k [LOCAL]` closes one, or all of them.
+function yuppssh-port() {
+    emulate -L zsh
+    setopt extended_glob
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-port [-L LOCAL] [-o] [user@]HOST [PORT] [SSH_ARGS...] | yuppssh-port [-k [LOCAL]]'
+    zparseopts -D -F -A opts L: o k 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local dir=${XDG_RUNTIME_DIR:-/tmp} sock info local_port
+    local -a socks
+
+    if (( ${+opts[-k]} )) || (( ! $# )); then
+        local want=${opts[-L]:-$1}
+        if [[ -n $want && $want != <1-65535> ]]; then
+            print -u2 -r -- $usage
+            return 2
+        fi
+        socks=($dir/yuppssh-port-${want:-<->}.sock(N))
+        integer n=0
+        for sock in $socks; do
+            local_port=${${sock:t:r}#yuppssh-port-}
+            info=$(<${sock:r}.info) 2>/dev/null
+            if ! command ssh -S $sock -O check yuppssh-port >/dev/null 2>&1; then
+                zmodload -F zsh/files b:zf_rm
+                zf_rm -f -- $sock ${sock:r}.info
+                continue
+            fi
+            (( ++n ))
+            if (( ${+opts[-k]} )); then
+                command ssh -S $sock -O exit yuppssh-port 2>/dev/null
+                zmodload -F zsh/files b:zf_rm
+                zf_rm -f -- ${sock:r}.info
+                print -r -- "yuppssh-port: closed localhost:$local_port ($info)"
+            else
+                print -r -- "localhost:$local_port  $info"
+            fi
+        done
+        if (( ! n )); then
+            print -u2 -r -- "yuppssh-port: no tunnel${want:+ on localhost:$want}"
+            return 1
+        fi
+        return 0
+    fi
+
+    local host=$1 port=
+    shift
+    if [[ $1 == <1-65535> ]]; then
+        port=$1
+        shift
+    elif [[ -n $1 && $1 != -* ]]; then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local target=localhost
+    if [[ -z $port ]]; then
+        _zc_yuppssh_pick_port $host "$@" || return
+        port=${reply[1]} target=${reply[2]}
+    fi
+    local_port=${opts[-L]:-$port}
+    (( ! ${+opts[-L]} && port < 1024 )) && local_port=$(( 10000 + port ))
+    if [[ $local_port != <1-65535> ]]; then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    sock=$dir/yuppssh-port-$local_port.sock
+    local url=http://localhost:$local_port
+    if command ssh -S $sock -O check yuppssh-port >/dev/null 2>&1; then
+        print -r -- "yuppssh-port: localhost:$local_port is already a tunnel ($(<${sock:r}.info)); \`yuppssh-port -k $local_port\` closes it"
+    else
+        command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
+            -L 127.0.0.1:$local_port:$target:$port "$@" $host || {
+            print -u2 -r -- "yuppssh-port: forward to $host:$port failed (localhost:$local_port in use? try -L)"
+            return 1
+        }
+        print -r -- "$host:$port" >| ${sock:r}.info
+        print -r -- "yuppssh-port: $host:$port is at $url; \`yuppssh-port -k $local_port\` closes it"
+    fi
+    if (( ${+opts[-o]} )); then
+        local opener=xdg-open
+        [[ $OSTYPE == darwin* ]] && opener=open
+        command $opener $url </dev/null >/dev/null 2>&1 &!
+    fi
+    return 0
+}
+
+##? _zc_yuppssh_pick_port HOST [SSH_ARGS...] - list HOST's listening TCP ports and pick one with fzf: reply=(PORT TARGET)
+function _zc_yuppssh_pick_port() {
+    emulate -L zsh
+    setopt extended_glob
+    local host=$1
+    shift
+    local out line addr port proc
+    out=$(command ssh "$@" $host 'ss -Hltnp 2>/dev/null || ss -Hltn') || {
+        print -u2 -r -- "yuppssh-port: cannot list ports on $host (needs ss there)"
+        return 1
+    }
+    local -a rows
+    local -A seen
+    for line in ${(f)out}; do
+        local -a f=(${=line})
+        addr=$f[4] port=${f[4]##*:}
+        [[ $port == <-> && -z $seen[$port] ]] || continue
+        seen[$port]=1
+        proc=${${(M)line:#*users:\(\(\"*}:+${${line#*users:\(\(\"}%%\"*}}
+        rows+=("$(printf '%-6s %-22s %s' $port ${addr%:*} ${proc:--})")
+    done
+    rows=(${(n)rows})
+    if (( ! $#rows )); then
+        print -u2 -r -- "yuppssh-port: nothing listens on $host"
+        return 1
+    fi
+    local pick
+    if (( ${+commands[fzf]} )) && [[ -t 0 && -t 1 ]]; then
+        pick=$(print -rl -- "PORT   ADDRESS                PROCESS (others' need root)" $rows |
+            command fzf --header-lines=1 --prompt="$host port> " --height=~50% --reverse --no-preview) || return 1
+    else
+        print -rl -- "ports listening on $host (yuppssh-port $host PORT):" $rows
+        return 1
+    fi
+    local -a w=(${=pick})
+    addr=$w[2]
+    reply=($w[1] localhost)
+    # A service bound to one address (not loopback or any) is reached there.
+    if [[ $addr != (0.0.0.0|\*|\[::\]|127.0.0.1|\[::1\]|\[::ffff:127.0.0.1\]) ]]; then
+        reply[2]=${${addr#\[}%\]}
+        [[ $reply[2] == *:* ]] && reply[2]="[$reply[2]]"
+    fi
+}
+
+##? yuppssh-time [user@]HOST [SSH_ARGS...] - set HOST's clock from this machine's (an offline HOST drifts, and HTTPS then fails); asks for HOST's sudo password
+##? Also writes the hardware clock where HOST has one.
+function yuppssh-time() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    if (( ! $# )) || [[ $1 == -* ]]; then
+        print -u2 -r -- 'usage: yuppssh-time [user@]HOST [SSH_ARGS...]'
+        return 2
+    fi
+    local host=$1 there
+    shift
+    zmodload -F zsh/datetime p:EPOCHREALTIME
+    # The offset is measured first, so the time is right whenever sudo's
+    # password prompt is answered.
+    float t0=$EPOCHREALTIME
+    there=$(command ssh "$@" $host 'date +%s') || {
+        print -u2 -r -- "yuppssh-time: cannot reach $host"
+        return 1
+    }
+    float t1=$EPOCHREALTIME
+    integer offset=$(( there - (t0 + t1) / 2 ))
+    if (( offset > -2 && offset < 2 )); then
+        print -r -- "yuppssh-time: $host's clock is right (${offset}s)"
+        return 0
+    fi
+    local way=ahead
+    (( offset < 0 )) && way=behind
+    print -r -- "yuppssh-time: $host is ${offset#-}s $way; setting it from this machine"
+    command ssh -t "$@" $host "sudo date -s \"@\$(( \$(date +%s) - ($offset) ))\" && { command -v hwclock >/dev/null 2>&1 && sudo hwclock -w 2>/dev/null; true; }" || {
+        print -u2 -r -- "yuppssh-time: setting $host's clock failed"
+        return 1
+    }
+}
+
+##? yuppssh-pcap [-i IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...] - capture packets on HOST with tcpdump and watch them live in Wireshark here
+##? -i  interface on HOST (default any)
+##? -w  write a pcap file instead (- for stdout, e.g. | tshark -r -); the
+##?     default without Wireshark or a display is HOST-DATE.pcap here
+##? FILTER is a tcpdump filter, e.g. `yuppssh-pcap jetson port 8554`. This
+##? ssh session's own packets are left out. tcpdump comes from HOST's PATH or
+##? a zssh bundle; sudo asks for HOST's password here when it needs one.
+##? Ctrl-C (or closing Wireshark) stops the capture, tcpdump on HOST included.
+function yuppssh-pcap() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-pcap [-i IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...]'
+    zparseopts -D -F -A opts i: w: 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    if (( ! $# )); then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local host=$1
+    shift
+    integer sep=${@[(i)--]}
+    local -a filter=("${@[1,sep-1]}") ssh_args=("${@[sep+1,-1]}")
+    local iface=${opts[-i]:-any} out=${opts[-w]-}
+    if [[ -z $out ]] && { (( ! ${+commands[wireshark]} )) || [[ -z $DISPLAY && -z $WAYLAND_DISPLAY ]] }; then
+        zmodload -F zsh/datetime b:strftime
+        strftime -s out '%Y%m%d-%H%M%S' $EPOCHSECONDS
+        out=${host#*@}-$out.pcap
+    fi
+    # Run by sh on HOST. SSH_CONNECTION names this session's ends.
+    local remote='set -- $SSH_CONNECTION
+own="not (host $1 and tcp port $2)"
+t=$(command -v tcpdump)
+[ -n "$t" ] || for t in /tmp/.zsh-portable/bin/tcpdump /tmp/.zsh-portable/*/bin/tcpdump; do [ -x "$t" ] && break; done
+[ -x "$t" ] || { echo "yuppssh-pcap: no tcpdump on '${(q)host}'" >&2; exit 127; }
+f='${(qq)filter}'
+if [ -n "$f" ]; then f="($f) and $own"; else f=$own; fi
+# tcpdump only sees this session end at its next write; a watcher (root
+# with it, under sudo) stops it once the session (the parent, sshd) is gone.
+cap='\''"$1" -U -n -s 0 -i "$2" -w - "$3" & c=$!
+while kill -0 "$4" 2>/dev/null && kill -0 $c 2>/dev/null; do sleep 1; done
+kill $c 2>/dev/null; wait $c'\''
+if [ "$(id -u)" = 0 ]; then set --
+elif sudo -n true 2>/dev/null; then set -- sudo -n
+else set -- sudo -S -p ""; fi
+exec "$@" sh -c "$cap" sh "$t" '${(qq)iface}' "$f" $PPID'
+    local pw=
+    if [[ $(command ssh "${ssh_args[@]}" $host '[ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null || echo password' 2>/dev/null) == password ]]; then
+        read -rs "pw?[sudo] password for $host: " </dev/tty || return 1
+        print -u2
+    fi
+    print -u2 -r -- "yuppssh-pcap: capturing on $host ($iface${filter:+, $filter}) into ${${out:-Wireshark}/#-/stdout}; Ctrl-C stops"
+    if [[ -z $out ]]; then
+        print -r -- $pw | command ssh "${ssh_args[@]}" $host "sh -c ${(qq)remote}" |
+            command wireshark -k -i - >/dev/null 2>&1
+    elif [[ $out == - ]]; then
+        print -r -- $pw | command ssh "${ssh_args[@]}" $host "sh -c ${(qq)remote}"
+    else
+        print -r -- $pw | command ssh "${ssh_args[@]}" $host "sh -c ${(qq)remote}" >| $out
+        print -u2 -r -- "yuppssh-pcap: wrote $out"
+    fi
+}
+
+##? yuppssh-mount [user@]HOST [PATH] [SSHFS_ARGS...] - mount HOST's PATH (default its home) at ~/mnt/HOST with sshfs
+##? A second PATH from one HOST goes to ~/mnt/HOST-NAME (NAME: PATH's last
+##? part). A stale mount (HOST went away) is remounted. SSHFS_ARGS go to sshfs,
+##? e.g. -o ProxyJump=jump or -p 2222. $YUPPSSH_MNT moves ~/mnt.
+##? `yuppssh-mount` lists the mounts; `yuppssh-mount -k [HOST|DIR]` unmounts
+##? one, or all of them.
+function yuppssh-mount() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local base=${YUPPSSH_MNT:-$HOME/mnt} usage='usage: yuppssh-mount [user@]HOST [PATH] [SSHFS_ARGS...] | yuppssh-mount [-k [HOST|DIR]]'
+    local line src dir
+    local -a mounts
+    # Mounts under $base: "SOURCE TARGET" (findmnt escapes spaces as \x20).
+    mounts=(${(f)"$(command findmnt -rn -t fuse.sshfs -o SOURCE,TARGET 2>/dev/null)"})
+    mounts=(${(M)mounts:#* $base/*})
+
+    if [[ $1 == -k ]] || (( ! $# )); then
+        local kill=0 want=${2:-}
+        [[ $1 == -k ]] && kill=1
+        integer n=0
+        for line in $mounts; do
+            src=${line%% *} dir=${line#* }
+            dir=${dir//\\x20/ }
+            if [[ -n $want && $dir != ${want:a} && $dir:t != ${want#*@}(|-*) ]]; then
+                continue
+            fi
+            (( ++n ))
+            if (( kill )); then
+                _zc_yuppssh_umount $dir
+            elif command timeout 5 stat -t -- $dir >/dev/null 2>&1; then
+                print -r -- "$dir  $src"
+            else
+                print -r -- "$dir  $src  (stale: yuppssh-mount -k ${dir:t})"
+            fi
+        done
+        if (( ! n )); then
+            print -u2 -r -- "yuppssh-mount: nothing mounted${want:+ for $want}"
+            return 1
+        fi
+        return 0
+    fi
+    if [[ $1 == -* ]]; then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    if (( ! ${+commands[sshfs]} )); then
+        print -u2 "yuppssh-mount: sshfs not found"
+        return 127
+    fi
+    local host=$1 rpath=
+    shift
+    if [[ -n $1 && $1 != -* ]]; then
+        rpath=$1
+        shift
+    fi
+    dir=$base/${host#*@}${rpath:+-${${rpath%/}:t}}
+    [[ -n $rpath && ${rpath%/} == (|\~) ]] && dir=$base/${host#*@}
+    for line in $mounts; do
+        [[ ${${line#* }//\\x20/ } == $dir ]] || continue
+        if command timeout 5 stat -t -- $dir >/dev/null 2>&1; then
+            print -r -- "yuppssh-mount: already mounted at $dir"
+            return 0
+        fi
+        print -r -- "yuppssh-mount: stale mount at $dir; remounting"
+        _zc_yuppssh_umount $dir >/dev/null
+    done
+    mkdir -p -- $dir || return 1
+    # From mount-sshfs.sh: no ssh multiplexing (a shared master's death would
+    # take the mount), reconnects, keepalives; caches refreshed on change.
+    command sshfs $host:$rpath $dir \
+        -o ControlMaster=no,ControlPath=none \
+        -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3 \
+        -o idmap=user,auto_cache,Compression=no "$@" || {
+        rmdir -- $dir 2>/dev/null
+        print -u2 -r -- "yuppssh-mount: sshfs $host:$rpath failed"
+        return 1
+    }
+    print -r -- "yuppssh-mount: $host:${rpath:-~} at $dir; \`yuppssh-mount -k ${dir:t}\` unmounts it"
+}
+
+##? _zc_yuppssh_umount DIR - unmount the sshfs mount at DIR (lazily if busy) and remove the empty dir
+function _zc_yuppssh_umount() {
+    if command fusermount3 -u -- $1 2>/dev/null || command fusermount -u -- $1 2>/dev/null ||
+       { [[ $OSTYPE == darwin* ]] && command umount -- $1 2>/dev/null }; then
+        print -r -- "yuppssh-mount: unmounted $1"
+    elif command fusermount3 -uz -- $1 2>/dev/null || command fusermount -uz -- $1 2>/dev/null; then
+        print -r -- "yuppssh-mount: $1 was busy; detached it (it goes when no longer in use)"
+    else
+        print -u2 -r -- "yuppssh-mount: cannot unmount $1"
+        return 1
+    fi
+    rmdir -- $1 2>/dev/null
+    return 0
 }

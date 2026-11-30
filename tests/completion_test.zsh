@@ -257,6 +257,10 @@ test_setup_registers_repo_functions() {
   assert_eq "$_comps[yuppssh-browser]" "_zc_yuppssh_browser" yuppssh-browser
   assert_eq "$_comps[yuppssh-share]" "_zc_yuppssh_share" yuppssh-share
   assert_eq "$_comps[yuppssh-proxy-shell]" "_zc_yuppssh_proxy_shell" yuppssh-proxy-shell
+  local c
+  for c in port time pcap mount; do
+    assert_eq "$_comps[yuppssh-$c]" "_zc_yuppssh_$c" yuppssh-$c
+  done
 }
 
 test_setup_tree_prefers_eza_completion() {

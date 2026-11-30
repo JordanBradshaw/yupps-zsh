@@ -64,7 +64,27 @@ yuppssh-proxy() {
     printf '  anything reading http_proxy/https_proxy/all_proxy (not under sudo; use sudo -E)\n'
     printf '  git over ssh: %s\n' "$_yp_git_ssh"
     printf '  docker pull: %s\n' "$_yp_docker"
+    _yp_clock
     printf '  each proxied command prints a [yuppssh-proxy] line; yuppssh-proxy shows this again; exit closes the proxy\n'
+}
+
+# Clock: an offline host's clock drifts (no NTP), and HTTPS then fails with
+# certificate errors. The offset is against @ORIGIN@'s clock at login (off
+# by the ssh login time, about a second).
+_yp_offset=$(( $(date +%s) - @NOW@ ))
+_yp_clock() {
+    local off=${_yp_offset#-} way='ahead of'
+    [ "$_yp_offset" -lt 0 ] && way=behind
+    if [ "$off" -gt 60 ]; then
+        printf '  \033[1;31mclock: %ss %s of @ORIGIN@; HTTPS will fail. yuppssh-time sets it from @ORIGIN@\033[0m\n' "$off" "$way"
+    fi
+}
+yuppssh-time() {
+    sudo date -s "@$(( $(date +%s) - _yp_offset ))" || return
+    _yp_offset=0
+    # Keep it over a reboot where there is a hardware clock.
+    command -v hwclock >/dev/null 2>&1 && sudo hwclock -w 2>/dev/null
+    printf '\033[1;33m[yuppssh-proxy]\033[0m clock set from @ORIGIN@\n'
 }
 yuppssh-proxy
 PS1='\[\e[1;33m\][yuppssh-proxy]\[\e[0m\] '"$PS1"

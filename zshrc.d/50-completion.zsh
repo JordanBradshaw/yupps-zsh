@@ -219,6 +219,42 @@ function _zc_yuppssh_proxy_shell() {
     '*:ssh argument:_files'
 }
 
+function _zc_yuppssh_port() {
+  _arguments -S \
+    '-L[local port]:port' \
+    '-o[open it in the browser]' \
+    '-k[close the tunnel on the local port, or all of them]' \
+    '1:host:_ssh_hosts' \
+    '2:port on the host (empty: pick from what listens there)' \
+    '*:ssh argument:_files'
+}
+
+function _zc_yuppssh_time() {
+  _arguments '1:host:_ssh_hosts' '*:ssh argument:_files'
+}
+
+function _zc_yuppssh_pcap() {
+  _arguments -S \
+    '-i[interface on the host (default any)]:interface' \
+    '-w[write a pcap file (- for stdout)]:file:_files' \
+    '1:host:_ssh_hosts' \
+    '*:tcpdump filter'
+}
+
+# Hosts, or after -k the mounts (dirs under ~/mnt).
+function _zc_yuppssh_mount() {
+  if [[ $words[2] == -k ]]; then
+    local -a dirs=(${YUPPSSH_MNT:-$HOME/mnt}/*(N/:t))
+    _describe -t mounts mount dirs
+    return
+  fi
+  _arguments -S \
+    '-k[unmount HOST or DIR, or all]' \
+    '1:host:_ssh_hosts' \
+    '2:path on the host (default its home)' \
+    '*:sshfs argument'
+}
+
 # yuppssh COMMAND: the yuppssh-* functions, then COMMAND's own completion.
 function _zc_yuppssh() {
   if (( CURRENT == 2 )); then
@@ -264,6 +300,10 @@ function _zc_completion_setup() {
   compdef _zc_yuppssh_browser yuppssh-browser
   compdef _zc_yuppssh_share yuppssh-share
   compdef _zc_yuppssh_proxy_shell yuppssh-proxy-shell
+  compdef _zc_yuppssh_port yuppssh-port
+  compdef _zc_yuppssh_time yuppssh-time
+  compdef _zc_yuppssh_pcap yuppssh-pcap
+  compdef _zc_yuppssh_mount yuppssh-mount
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

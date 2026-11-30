@@ -17,6 +17,8 @@ assert_eq() {
 
 # stub_cmd NAME [BODY]: create an executable in $STUB_BIN.
 stub_cmd() {
+  # A link to a real tool (tests link some in) would be written through.
+  /bin/rm -f $STUB_BIN/$1
   print -r -- "#!/bin/sh
 ${2:-exit 0}" >| $STUB_BIN/$1
   # Absolute paths: tests may narrow PATH to $STUB_BIN.
