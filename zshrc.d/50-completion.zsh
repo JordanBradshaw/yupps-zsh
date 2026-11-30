@@ -161,6 +161,7 @@ function _zc_yuppssh_gui_hosts() {
 function _zc_yuppssh_gui() {
   local modes='(--auto --waypipe --xpra --xpra-keep --xpra-kill --docker --proxy)'
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     "$modes--auto[waypipe, else xpra, else ssh -X (default)]" \
     "$modes--waypipe[waypipe over ssh]" \
     "$modes--xpra[xpra session that ends with the command]" \
@@ -178,6 +179,7 @@ function _zc_yuppssh_gui() {
 
 function _zc_yuppssh_code() {
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '--keep[session outlives the connection]' \
     '--display=[xpra display number]:display number' \
     '--clip[share the clipboard]' \
@@ -187,6 +189,7 @@ function _zc_yuppssh_code() {
 
 function _zc_yuppssh_vpn() {
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '--dns[send DNS queries through the host]' \
     '-k[stop the tunnel via the host, or all of them]' \
     '1:host:_ssh_hosts' \
@@ -195,6 +198,7 @@ function _zc_yuppssh_vpn() {
 
 function _zc_yuppssh_browser() {
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '(-d -b)-n[tunnel only, no browser]' \
     '-p[local SOCKS port]:port' \
     '(-n)-d[browser profile dir]:directory:_directories' \
@@ -206,6 +210,7 @@ function _zc_yuppssh_browser() {
 
 function _zc_yuppssh_share() {
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '-p[proxy port, here and on the host]:port' \
     '-k[stop the share on the port]' \
     '1:host:_ssh_hosts' \
@@ -214,6 +219,7 @@ function _zc_yuppssh_share() {
 
 function _zc_yuppssh_proxy_shell() {
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '-p[proxy port, here and on the host]:port' \
     '1:host:_ssh_hosts' \
     '*:ssh argument:_files'
@@ -221,6 +227,7 @@ function _zc_yuppssh_proxy_shell() {
 
 function _zc_yuppssh_port() {
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '-L[local port]:port' \
     '-o[open it in the browser]' \
     '-k[close the tunnel on the local port, or all of them]' \
@@ -230,12 +237,14 @@ function _zc_yuppssh_port() {
 }
 
 function _zc_yuppssh_time() {
-  _arguments '1:host:_ssh_hosts' '*:ssh argument:_files'
+  _arguments '-i[ssh identity file]:key file:_files' '1:host:_ssh_hosts' '*:ssh argument:_files'
 }
 
 function _zc_yuppssh_pcap() {
   _arguments -S \
-    '-i[interface on the host (default any)]:interface' \
+    '-i[ssh identity file]:key file:_files' \
+    '(--interface)-I[interface on the host (default any)]:interface' \
+    '(-I)--interface=[interface on the host (default any)]:interface' \
     '-w[write a pcap file (- for stdout)]:file:_files' \
     '1:host:_ssh_hosts' \
     '*:tcpdump filter'
@@ -249,6 +258,7 @@ function _zc_yuppssh_mount() {
     return
   fi
   _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
     '-k[unmount HOST or DIR, or all]' \
     '1:host:_ssh_hosts' \
     '2:path on the host (default its home)' \

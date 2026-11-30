@@ -54,6 +54,7 @@ if command -v docker >/dev/null 2>&1; then
     }
     trap '[ "$_yp_docker_on" = 1 ] && docker-proxy-off' EXIT
     _yp_docker="docker-proxy-on (restarts docker and its containers; undone on exit)"
+    _yp_has_docker=1
 else
     _yp_docker="no docker here"
 fi
@@ -65,26 +66,44 @@ yuppssh-proxy() {
     printf '  git over ssh: %s\n' "$_yp_git_ssh"
     printf '  docker pull: %s\n' "$_yp_docker"
     _yp_clock
-    printf '  each proxied command prints a [yuppssh-proxy] line; yuppssh-proxy shows this again; exit closes the proxy\n'
+    printf '  commands here: yuppssh-time (set the clock from @ORIGIN@)%s, yuppssh-proxy (this again)\n' \
+        "${_yp_has_docker:+, docker-proxy-on/off}"
+    printf '  each proxied command prints a [yuppssh-proxy] line; exit closes the proxy\n'
 }
 
 # Clock: an offline host's clock drifts (no NTP), and HTTPS then fails with
 # certificate errors. The offset is against @ORIGIN@'s clock at login (off
-# by the ssh login time, about a second).
-_yp_offset=$(( $(date +%s) - @NOW@ ))
+# by the ssh login time, about a second). The login time is filled in by
+# yuppssh-proxy-shell; a shell that loaded an older one leaves it out.
+_yp_now='@NOW@'
+case $_yp_now in
+    '' | *[!0-9]*) _yp_offset= ;;
+    *) _yp_offset=$(( $(date +%s) - _yp_now )) ;;
+esac
 _yp_clock() {
+    if [ -z "$_yp_offset" ]; then
+        printf '  clock: not checked (@ORIGIN@'\''s shell has an older yuppssh-proxy-shell loaded; open a new shell there)\n'
+        return
+    fi
     local off=${_yp_offset#-} way='ahead of'
     [ "$_yp_offset" -lt 0 ] && way=behind
     if [ "$off" -gt 60 ]; then
-        printf '  \033[1;31mclock: %ss %s of @ORIGIN@; HTTPS will fail. yuppssh-time sets it from @ORIGIN@\033[0m\n' "$off" "$way"
+        printf '  \033[1;31mclock: %ss %s @ORIGIN@ (%s here); HTTPS will fail. Run yuppssh-time\033[0m\n' \
+            "$off" "$way" "$(date '+%F %T %Z')"
+    else
+        printf '  clock: matches @ORIGIN@\n'
     fi
 }
 yuppssh-time() {
-    sudo date -s "@$(( $(date +%s) - _yp_offset ))" || return
+    if [ -z "$_yp_offset" ]; then
+        echo "yuppssh-time: @ORIGIN@'s time is unknown here; open a new shell on @ORIGIN@ and rerun yuppssh-proxy-shell" >&2
+        return 1
+    fi
+    sudo date -s "@$(( $(date +%s) - _yp_offset ))" >/dev/null || return
     _yp_offset=0
     # Keep it over a reboot where there is a hardware clock.
     command -v hwclock >/dev/null 2>&1 && sudo hwclock -w 2>/dev/null
-    printf '\033[1;33m[yuppssh-proxy]\033[0m clock set from @ORIGIN@\n'
+    printf '\033[1;33m[yuppssh-proxy]\033[0m clock set from @ORIGIN@: %s\n' "$(date '+%F %T %Z')"
 }
 yuppssh-proxy
 PS1='\[\e[1;33m\][yuppssh-proxy]\[\e[0m\] '"$PS1"

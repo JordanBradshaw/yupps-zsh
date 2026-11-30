@@ -708,7 +708,7 @@ HOME='$SANDBOX'/remote /bin/sh -c "$last"'
     stub_cmd $t "echo \"$t \$* https_proxy=\${https_proxy:-}\""
   done
   for t in sh bash mktemp mkdir chmod ln rm sed env dirname grep cat sleep ls date; do
-    /bin/ln -sf ${commands[$t]:-/bin/$t} $STUB_BIN/$t
+    /bin/ln -sf $(path=(/usr/bin /bin); whence -p $t) $STUB_BIN/$t
   done
   /bin/mkdir -p $SANDBOX/remote
 }
@@ -766,6 +766,7 @@ test_proxy_shell_docker_needs_docker_proxy_on() {
   local out
   out=$(print -l 'docker pull x' 'type docker-proxy-on >/dev/null && echo HAS-ON' exit | yuppssh-proxy-shell box 2>&1)
   [[ $out == *"docker pull: docker-proxy-on (restarts docker"* ]] || fail "banner: $out"
+  [[ $out == *"commands here: yuppssh-time"*", docker-proxy-on/off, yuppssh-proxy"* ]] || fail "commands: $out"
   [[ $out == *"[yuppssh-proxy] docker via nothing: the daemon pulls; run docker-proxy-on first"* ]] || fail "note: $out"
   [[ $out == *HAS-ON* ]] || fail "no docker-proxy-on"
 }
@@ -912,10 +913,11 @@ test_proxy_shell_warns_about_clock() {
   load_conf --no-stubs
   stub_proxy_shell
   /bin/rm -f $STUB_BIN/date
-  stub_cmd date 'if [ "$1" = +%s ]; then echo $(( $(/bin/date +%s) - 7200 )); else echo "date $*"; fi'
+  stub_cmd date 'if [ "$1" = +%s ]; then echo $(( $(/bin/date +%s) - 7200 )); else echo "date $*" >&2; fi'
   local out
   out=$(print -l 'yuppssh-time' 'echo OFF=$_yp_offset' exit | yuppssh-proxy-shell box 2>&1)
-  [[ $out == *"clock: "(7199|7200|7201)"s behind "*"; HTTPS will fail. yuppssh-time sets it from"* ]] || fail "banner: $out"
+  [[ $out == *"clock: "(7199|7200|7201)"s behind "*"; HTTPS will fail. Run yuppssh-time"* ]] || fail "banner: $out"
+  [[ $out == *"commands here: yuppssh-time (set the clock from "*"), yuppssh-proxy (this again)"* ]] || fail "commands: $out"
   [[ $out == *"date -s @"* ]] || fail "no date -s: $out"
   [[ $out == *"OFF=0"* ]] || fail "offset not reset: $out"
 }
@@ -924,7 +926,20 @@ test_proxy_shell_right_clock_no_warning() {
   load_conf --no-stubs
   stub_proxy_shell
   local out=$(print exit | yuppssh-proxy-shell box 2>&1)
-  [[ $out != *"clock:"* ]] || fail "warned: $out"
+  [[ $out == *"  clock: matches "* ]] || fail "no clock line: $out"
+  [[ $out != *"HTTPS will fail"* ]] || fail "warned: $out"
+}
+
+# A local shell that loaded an older yuppssh-proxy-shell doesn't fill in the
+# login time: no clock check, and no bash errors.
+test_proxy_shell_without_login_time() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  functions[yuppssh-proxy-shell]=${functions[yuppssh-proxy-shell]//'@NOW@'/@XX@}
+  local out=$(print 'yuppssh-time; echo rc=$?' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"clock: not checked"* ]] || fail "banner: $out"
+  [[ $out != *"integer expression"* && $out != *"syntax error"* ]] || fail "bash errors: $out"
+  [[ $out == *"yuppssh-time: "*"time is unknown here"*"rc=1"* ]] || fail "yuppssh-time: $out"
 }
 
 # yuppssh-pcap: ssh's stub answers the sudo probe with $SANDBOX/probe and
@@ -946,10 +961,19 @@ esac'
 test_pcap_writes_file_without_own_session() {
   load_conf --no-stubs
   stub_pcap
-  yuppssh-pcap -i eth0 -w $SANDBOX/c.pcap me@box port 80 or port 443 -- -J jump 2>/dev/null || fail "failed"
+  yuppssh-pcap -I eth0 -i ~/k -w $SANDBOX/c.pcap me@box port 80 or port 443 -- -J jump 2>/dev/null || fail "failed"
   assert_eq "$(<$SANDBOX/c.pcap)" \
     "tcpdump -U -n -s 0 -i eth0 -w - (port 80 or port 443) and not (host 1.2.3.4 and tcp port 5555)"
-  assert_eq "$(<$SANDBOX/ssh.log)" "-J jump me@box" ssh
+  assert_eq "$(<$SANDBOX/ssh.log)" "-i $HOME/k -J jump me@box" ssh
+}
+
+test_pcap_interface_long_option() {
+  load_conf --no-stubs
+  stub_pcap
+  yuppssh-pcap --interface=wlan0 -w $SANDBOX/a.pcap box 2>/dev/null
+  [[ $(<$SANDBOX/a.pcap) == "tcpdump -U -n -s 0 -i wlan0 "* ]] || fail "=: $(<$SANDBOX/a.pcap)"
+  yuppssh-pcap --interface eth1 -w $SANDBOX/b.pcap box 2>/dev/null
+  [[ $(<$SANDBOX/b.pcap) == "tcpdump -U -n -s 0 -i eth1 "* ]] || fail "space: $(<$SANDBOX/b.pcap)"
 }
 
 test_pcap_no_filter_and_default_file() {
@@ -997,8 +1021,9 @@ stub_mount() {
   stub_cmd timeout 'shift; exec "$@"'
   stub_cmd stat 'for a; do :; done; ! grep -qxF -- "$a" '$SANDBOX'/stale 2>/dev/null'
   local t
-  for t in cat grep mkdir rmdir; do /bin/ln -sf ${commands[$t]:-/bin/$t} $STUB_BIN/$t; done
+  for t in cat grep mkdir rmdir; do /bin/ln -sf $(path=(/usr/bin /bin); whence -p $t) $STUB_BIN/$t; done
   export YUPPSSH_MNT=$SANDBOX/mnt
+  rehash
 }
 
 typeset -g SSHFS_OPTS='-o ControlMaster=no,ControlPath=none -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3 -o idmap=user,auto_cache,Compression=no'
@@ -1052,6 +1077,64 @@ test_mount_nothing_and_no_sshfs() {
   /bin/rm $STUB_BIN/sshfs
   rehash
   yuppssh-mount box 2>/dev/null; assert_eq $? 127 "no sshfs"
+}
+
+# -i KEY before HOST reaches ssh (or the tool's ssh) in every helper.
+test_key_option_reaches_ssh() {
+  load_conf
+  local key=$SANDBOX/my\ key
+  DISPLAY=:0 WAYLAND_DISPLAY=wayland-0
+  assert_eq "$(joined "$(yuppssh-gui --waypipe -i $key box gedit)")" "waypipe|ssh|-i|$key|box|gedit" waypipe
+  assert_eq "$(joined "$(yuppssh-gui --proxy -i$key box xclock)")" "ssh|-X|-i|$key|box|xclock" proxy
+  [[ $(yuppssh-gui -i $key --xpra box gimp) == *$'\n'"--ssh=ssh -i ${(q)key}"$'\n'* ]] || fail "xpra"
+  [[ $(yuppssh-code -i $key box) == *$'\n'"--ssh=ssh -i ${(q)key}"$'\n'* ]] || fail "code"
+}
+
+test_key_option_vpn_and_tunnels() {
+  load_conf
+  stub_sshuttle
+  yuppssh-vpn -i /k box >/dev/null || fail vpn
+  assert_eq "$(joined "$(<$SANDBOX/sshuttle.log)")" \
+    "sshuttle|--daemon|--pidfile=$SANDBOX/yuppssh-vpn-box.pid|--ssh-cmd|ssh -i /k|-r|box|0/0" vpn
+  yuppssh-vpn -k box >/dev/null
+  stub_ssh_browser
+  yuppssh-browser -n -i /k box -J j >/dev/null
+  [[ $(<$SANDBOX/ssh.log) == *"-D 127.0.0.1:1080 -i /k -J j box"* ]] || fail "browser: $(<$SANDBOX/ssh.log)"
+}
+
+test_key_option_share_port_time_mount() {
+  load_conf --no-stubs
+  stub_share
+  yuppssh-share -i /k box >/dev/null || fail share
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:3128:127.0.0.1:3128 -i /k box" ]] || fail "share: $(<$SANDBOX/ssh.log)"
+  kill $(<$SANDBOX/yuppssh-share-3128.pid)
+  /bin/rm -f $SANDBOX/ssh.log
+  stub_port
+  yuppssh-port -i /k box 8080 >/dev/null || fail port
+  [[ $(<$SANDBOX/ssh.log) == *"-L 127.0.0.1:8080:localhost:8080 -i /k box" ]] || fail "port: $(<$SANDBOX/ssh.log)"
+  stub_time
+  print 0 >| $SANDBOX/offset
+  stub_cmd ssh 'echo "$*" >> '$SANDBOX'/time.log; echo $(/bin/date +%s)'
+  yuppssh-time -i /k box >/dev/null
+  assert_eq "$(<$SANDBOX/time.log)" "-i /k box date +%s" time
+  stub_mount
+  yuppssh-mount -i /k box >/dev/null
+  [[ $(<$SANDBOX/mount.log) == *" -o IdentityFile=/k" ]] || fail "mount: $(<$SANDBOX/mount.log)"
+}
+
+test_proxy_shell_key_option() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  : >| $SANDBOX/ssh-skip
+  yuppssh-proxy-shell -i /k box >/dev/null
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:3129:127.0.0.1:3129 -i /k box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+# An ssh option before HOST says where it goes.
+test_usage_says_where_ssh_options_go() {
+  load_conf --no-stubs
+  local err=$(yuppssh-proxy-shell -J jump box 2>&1)
+  [[ $err == *'usage: yuppssh-proxy-shell [-i KEY]'*'other ssh options after it'* ]] || fail "err: $err"
 }
 
 test_zc_docker_ssh_runs_command_in_container() {

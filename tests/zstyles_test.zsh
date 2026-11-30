@@ -101,7 +101,7 @@ test_command_preview_shows_function_notes() {
   local v
   zstyle -s ':fzf-tab:complete:-command-:' fzf-preview v
   local out=$(PATH=/usr/bin:/bin /usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=yuppssh-gui; $v")
-  [[ $out == 'yuppssh-gui [MODE]'*' - run a GUI COMMAND on HOST'*'--xpra-keep'* ]] || fail "preview: $out"
+  [[ $out == 'yuppssh-gui [-i KEY] [MODE]'*' - run a GUI COMMAND on HOST'*'--xpra-keep'* ]] || fail "preview: $out"
 }
 
 test_yuppssh_subcommand_preview_shows_notes() {
@@ -109,7 +109,7 @@ test_yuppssh_subcommand_preview_shows_notes() {
   local v
   zstyle -s ':fzf-tab:complete:yuppssh:' fzf-preview v || { fail "no preview"; return }
   local out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=vpn; $v")
-  [[ $out == 'yuppssh-vpn [--dns]'* ]] || fail "preview: $out"
+  [[ $out == 'yuppssh-vpn [-i KEY] [--dns]'* ]] || fail "preview: $out"
   zstyle -s ':fzf-tab:complete:zhelp:' fzf-preview v || { fail "no zhelp preview"; return }
   out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=mkcd; $v")
   [[ $out == 'mkcd DIR - '* ]] || fail "zhelp preview: $out"

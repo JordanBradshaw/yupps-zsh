@@ -18,6 +18,12 @@ function _zc_yuppssh_notes() {
     fi
 }
 
+##? _zc_yuppssh_usage USAGE - print USAGE and where ssh options go, to stderr
+function _zc_yuppssh_usage() {
+    print -u2 -r -- $1
+    print -u2 -r -- "  (-i KEY goes before HOST; other ssh options after it, e.g. HOST -J jump -p 2222)"
+}
+
 ##? yuppssh [-h|--help] [COMMAND [ARGS...]] - list the yuppssh-* helpers with their options, or run yuppssh-COMMAND
 function yuppssh() {
     emulate -L zsh
@@ -30,6 +36,7 @@ function yuppssh() {
             (( $#name - 8 > width )) && width=$(( $#name - 8 ))
         done
         print -r -- "usage: yuppssh COMMAND [ARGS...] runs yuppssh-COMMAND; yuppssh-COMMAND --help shows one"
+        print -r -- "every command takes -i KEY (an ssh identity file) before HOST"
         print -r -- ""
         for name in $names; do
             printf '  %-*s  %s\n' $width ${name#yuppssh-} "${_zc_help_summary[$name]}"
@@ -47,7 +54,8 @@ function yuppssh() {
     yuppssh-$1 "${@[2,-1]}"
 }
 
-##? yuppssh-gui [MODE] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...] - run a GUI COMMAND on HOST with its window here
+##? yuppssh-gui [-i KEY] [MODE] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...] - run a GUI COMMAND on HOST with its window here
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? Modes:
 ##?   --auto       (default) waypipe if this is a Wayland session and both ends
 ##?                have it, else xpra if both ends have it, else --proxy
@@ -70,29 +78,34 @@ function yuppssh() {
 function yuppssh-gui() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
-    local usage='usage: yuppssh-gui [--auto|--waypipe|--xpra|--xpra-keep|--xpra-kill|--docker|--proxy] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...]'
-    local mode=auto display=
+    local usage='usage: yuppssh-gui [-i KEY] [--auto|--waypipe|--xpra|--xpra-keep|--xpra-kill|--docker|--proxy] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...]'
+    local mode=auto display= key=
     integer net=0 clip=0
     while (( $# )); do
         case $1 in
+            -i)
+                (( $# > 1 )) || { _zc_yuppssh_usage $usage; return 2 }
+                key=$2
+                shift ;;
+            -i?*) key=${1#-i} ;;
             --auto|--waypipe|--xpra|--xpra-keep|--xpra-kill|--docker|--proxy)
                 mode=${1#--} ;;
             --display=*) display=${1#*=} ;;
             --display)
-                (( $# > 1 )) || { print -u2 -r -- $usage; return 2 }
+                (( $# > 1 )) || { _zc_yuppssh_usage $usage; return 2 }
                 display=$2
                 shift ;;
             --net) net=1 ;;
             --clip) clip=1 ;;
             --) shift; break ;;
-            -*) print -u2 -r -- $usage; return 2 ;;
+            -*) _zc_yuppssh_usage $usage; return 2 ;;
             *) break ;;
         esac
         shift
     done
     display=${display#:}
     if (( ! $# )) || [[ -n $display && $display != <-> ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local host=$1
@@ -101,12 +114,16 @@ function yuppssh-gui() {
     local -a cmd=("${@[1,sep-1]}") tool=("${@[sep+1,-1]}")
     if { [[ $mode == xpra-kill ]] && (( $#cmd )) } ||
        { [[ $mode != (xpra-keep|xpra-kill|docker) ]] && (( ! $#cmd )) }; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
 
     # The command line for HOST's shell, which splits it again.
-    local -a qcmd=(${(q-)cmd})
+    local -a qcmd=(${(q-)cmd}) sshkey xprassh
+    if [[ -n $key ]]; then
+        sshkey=(-i $key)
+        xprassh=(--ssh="ssh -i ${(q)key:a}")
+    fi
     local need
     if [[ $mode == auto ]]; then
         if (( ! ${+commands[ssh]} )); then
@@ -114,7 +131,7 @@ function yuppssh-gui() {
             return 127
         fi
         local -a there
-        there=(${(f)"$(command ssh $host 'for t in waypipe xpra; do command -v $t >/dev/null 2>&1 && echo $t; done; true')"}) || {
+        there=(${(f)"$(command ssh $sshkey $host 'for t in waypipe xpra; do command -v $t >/dev/null 2>&1 && echo $t; done; true')"}) || {
             print -u2 "yuppssh-gui: cannot reach $host"
             return 1
         }
@@ -162,24 +179,24 @@ function yuppssh-gui() {
                 print -u2 "yuppssh-gui: waypipe needs a local Wayland session (WAYLAND_DISPLAY)"
                 return 1
             fi
-            command waypipe "${tool[@]}" ssh $host $qcmd ;;
+            command waypipe "${tool[@]}" ssh $sshkey $host $qcmd ;;
         proxy)
             if [[ -z $DISPLAY ]]; then
                 print -u2 "yuppssh-gui: ssh -X needs a local X display (DISPLAY); on Wayland start Xwayland"
                 return 1
             fi
-            command ssh -X "${tool[@]}" $host $qcmd ;;
+            command ssh -X $sshkey "${tool[@]}" $host $qcmd ;;
         xpra)
-            command xpra start $url --start-child="$qcmd" \
+            command xpra start $url $xprassh --start-child="$qcmd" \
                 --exit-with-children=yes $clipboard "${tool[@]}" ;;
         xpra-keep)
             if (( $#cmd )); then
-                command xpra start $url --start="$qcmd" $clipboard "${tool[@]}"
+                command xpra start $url $xprassh --start="$qcmd" $clipboard "${tool[@]}"
             else
-                command xpra attach $url $clipboard "${tool[@]}"
+                command xpra attach $url $xprassh $clipboard "${tool[@]}"
             fi ;;
         xpra-kill)
-            command xpra stop $url "${tool[@]}" ;;
+            command xpra stop $url $xprassh "${tool[@]}" ;;
         docker-exec)
             command xpra start $url --ssh=$_zc_remote_bin/zc-docker-ssh \
                 --start-child="$qcmd" --exit-with-children=yes $clipboard "${tool[@]}" ;;
@@ -200,7 +217,8 @@ function _zc_yuppssh_pid() {
     [[ $p == <1-> ]] && kill -0 $p 2>/dev/null && print -r -- $p
 }
 
-##? yuppssh-code [--keep] [--display N] [--clip] [user@]HOST [PATH...] [-- XPRA_ARGS...] - VS Code from HOST in an xpra window here, with its own throwaway profile
+##? yuppssh-code [-i KEY] [--keep] [--display N] [--clip] [user@]HOST [PATH...] [-- XPRA_ARGS...] - VS Code from HOST in an xpra window here, with its own throwaway profile
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? The profile is /tmp/yuppssh-code-UID on HOST, so a VS Code already running
 ##? there (which would take the window) is left alone; settings and state
 ##? don't persist across reboots. Extensions are shared (~/.vscode/extensions).
@@ -213,25 +231,30 @@ function _zc_yuppssh_pid() {
 function yuppssh-code() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
-    local usage='usage: yuppssh-code [--keep] [--display N] [--clip] [user@]HOST [PATH...] [-- XPRA_ARGS...]'
+    local usage='usage: yuppssh-code [-i KEY] [--keep] [--display N] [--clip] [user@]HOST [PATH...] [-- XPRA_ARGS...]'
     local mode=--xpra
     local -a opts
     while (( $# )); do
         case $1 in
             --keep) mode=--xpra-keep ;;
             --clip) opts+=(--clip) ;;
+            -i)
+                (( $# > 1 )) || { _zc_yuppssh_usage $usage; return 2 }
+                opts+=(-i $2)
+                shift ;;
+            -i?*) opts+=($1) ;;
             --display=*) opts+=($1) ;;
             --display)
-                (( $# > 1 )) || { print -u2 -r -- $usage; return 2 }
+                (( $# > 1 )) || { _zc_yuppssh_usage $usage; return 2 }
                 opts+=(--display=$2)
                 shift ;;
-            -*) print -u2 -r -- $usage; return 2 ;;
+            -*) _zc_yuppssh_usage $usage; return 2 ;;
             *) break ;;
         esac
         shift
     done
     if (( ! $# )) || [[ -n ${opts[(r)--display=*]} && ${${opts[(r)--display=*]}#--display=} != (:|)<-> ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local host=$1
@@ -245,7 +268,8 @@ function yuppssh-code() {
         code "${paths[@]}" -- "${tool[@]}"
 }
 
-##? yuppssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] - route SUBNETs (default 0/0: everything) through HOST with sshuttle, in the background
+##? yuppssh-vpn [-i KEY] [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] - route SUBNETs (default 0/0: everything) through HOST with sshuttle, in the background
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? --dns  send DNS queries through HOST too
 ##? TOOL_ARGS go to sshuttle, e.g. `yuppssh-vpn box 10.0.0.0/8 -- -x 10.0.0.1`.
 ##? sshuttle asks for sudo to set up the firewall; HOST needs only python.
@@ -255,15 +279,20 @@ function yuppssh-vpn() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     setopt extended_glob
-    local usage='usage: yuppssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] | yuppssh-vpn -k [HOST]'
-    local -a dns
+    local usage='usage: yuppssh-vpn [-i KEY] [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] | yuppssh-vpn -k [HOST]'
+    local -a dns sshcmd
     integer kill=0
     while (( $# )); do
         case $1 in
             --dns) dns=(--dns) ;;
+            -i)
+                (( $# > 1 )) || { _zc_yuppssh_usage $usage; return 2 }
+                sshcmd=(--ssh-cmd "ssh -i ${(q)2:a}")
+                shift ;;
+            -i?*) sshcmd=(--ssh-cmd "ssh -i ${(q)${1#-i}:a}") ;;
             -k) kill=1 ;;
             --) shift; break ;;
-            -*) print -u2 -r -- $usage; return 2 ;;
+            -*) _zc_yuppssh_usage $usage; return 2 ;;
             *) break ;;
         esac
         shift
@@ -289,7 +318,7 @@ function yuppssh-vpn() {
     fi
 
     if [[ -z $host ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     shift
@@ -305,14 +334,15 @@ function yuppssh-vpn() {
         print -r -- "yuppssh-vpn: already up via $host (pid $pid)"
         return 0
     fi
-    command sshuttle --daemon --pidfile=$pidfile $dns -r $host "${tool[@]}" $subnets || {
+    command sshuttle --daemon --pidfile=$pidfile $dns $sshcmd -r $host "${tool[@]}" $subnets || {
         print -u2 -r -- "yuppssh-vpn: sshuttle via $host failed"
         return 1
     }
     print -r -- "yuppssh-vpn: routing ${(j:, :)subnets} via $host; \`yuppssh-vpn -k $host\` stops it"
 }
 
-##? yuppssh-browser [-n | [-d DIR] [-b BROWSER]] [-p PORT] [user@]HOST [SSH_ARGS...] - browse through HOST: SOCKS tunnel (ssh -D) plus a browser window that uses it; closing the browser closes the tunnel
+##? yuppssh-browser [-i KEY] [-n | [-d DIR] [-b BROWSER]] [-p PORT] [user@]HOST [SSH_ARGS...] - browse through HOST: SOCKS tunnel (ssh -D) plus a browser window that uses it; closing the browser closes the tunnel
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? -n  tunnel only, no browser: prints the proxy URL; it stays up until -k
 ##? -p  local SOCKS port (default 1080)
 ##? -d  browser profile dir (default /tmp/chromium-ssh-proxy-PORT)
@@ -323,12 +353,12 @@ function yuppssh-browser() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-browser [-n | [-d DIR] [-b BROWSER]] [-p PORT] [-k] [user@]HOST [SSH_ARGS...]'
-    zparseopts -D -F -A opts p: d: b: k n 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local usage='usage: yuppssh-browser [-i KEY] [-n | [-d DIR] [-b BROWSER]] [-p PORT] [-k] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts p: d: b: k n i: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
 
     local port=${opts[-p]:-1080}
     if [[ $port != <1-65535> ]] || { (( ${+opts[-n]} )) && (( ${+opts[-d]} || ${+opts[-b]} )) }; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     # Control socket: lets later calls find, reuse and close the tunnel.
@@ -345,7 +375,7 @@ function yuppssh-browser() {
     fi
 
     if (( ! $# )); then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local host=$1
@@ -371,7 +401,7 @@ function yuppssh-browser() {
         print "yuppssh-browser: reusing the tunnel on 127.0.0.1:$port"
     else
         command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
-            -D 127.0.0.1:$port "$@" $host || {
+            -D 127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
             print -u2 "yuppssh-browser: tunnel to $host failed"
             return 1
         }
@@ -398,7 +428,8 @@ function yuppssh-browser() {
     } </dev/null >/dev/null 2>&1 &!
 }
 
-##? yuppssh-share [-p PORT] [user@]HOST [SSH_ARGS...] - give HOST (no internet of its own) this machine's internet: a gost HTTP and SOCKS5 proxy here, reached from HOST's 127.0.0.1:PORT over ssh -R
+##? yuppssh-share [-i KEY] [-p PORT] [user@]HOST [SSH_ARGS...] - give HOST (no internet of its own) this machine's internet: a gost HTTP and SOCKS5 proxy here, reached from HOST's 127.0.0.1:PORT over ssh -R
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? -p  port, here and on HOST (default 3128)
 ##? Prints what to run on HOST to use it: proxy variables (curl, pip, podman,
 ##? git over https), GIT_SSH_COMMAND for git over ssh (needs nc on HOST),
@@ -410,11 +441,11 @@ function yuppssh-share() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-share [-p PORT] [-k] [user@]HOST [SSH_ARGS...]'
-    zparseopts -D -F -A opts p: k 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local usage='usage: yuppssh-share [-i KEY] [-p PORT] [-k] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts p: k i: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
     local port=${opts[-p]:-3128}
     if [[ $port != <1-65535> ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local dir=${XDG_RUNTIME_DIR:-/tmp}
@@ -440,7 +471,7 @@ function yuppssh-share() {
     fi
 
     if (( ! $# )); then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local host=$1
@@ -460,7 +491,7 @@ function yuppssh-share() {
         pid=$REPLY
     fi
     command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port "$@" $host || {
+        -R 127.0.0.1:$port:127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
         kill $pid 2>/dev/null
         zmodload -F zsh/files b:zf_rm
         zf_rm -f -- $pidfile
@@ -488,7 +519,8 @@ function _zc_yuppssh_gost() {
     fi
 }
 
-##? yuppssh-proxy-shell [-p PORT] [user@]HOST [SSH_ARGS...] - a shell on HOST (no internet of its own) that reaches the internet through this machine; exit it to close the proxy
+##? yuppssh-proxy-shell [-i KEY] [-p PORT] [user@]HOST [SSH_ARGS...] - a shell on HOST (no internet of its own) that reaches the internet through this machine; exit it to close the proxy
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? -p  port, here and on HOST (default 3129; yuppssh-share uses 3128)
 ##? The shell is bash, with your ~/.bashrc, plus: the proxy variables; apt,
 ##? apt-get, git, curl, wget, pip, pip3, podman and docker (those HOST has)
@@ -503,11 +535,11 @@ function yuppssh-proxy-shell() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-proxy-shell [-p PORT] [user@]HOST [SSH_ARGS...]'
-    zparseopts -D -F -A opts p: 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local usage='usage: yuppssh-proxy-shell [-i KEY] [-p PORT] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts p: i: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
     local port=${opts[-p]:-3129}
     if [[ $port != <1-65535> ]] || (( ! $# )); then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local host=$1
@@ -543,7 +575,7 @@ bash --rcfile "$d/rc" -i'
     print -r -- "yuppssh-proxy-shell: shell on $host with internet through this machine (127.0.0.1:$port); exit it to close the proxy"
     integer status_
     command ssh -t -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port "$@" $host "sh -c ${(qq)remote}"
+        -R 127.0.0.1:$port:127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     kill $pid 2>/dev/null
     zmodload -F zsh/files b:zf_rm
@@ -570,7 +602,8 @@ function _zc_yuppssh_share_hints() {
     print -r -- "stop: $3"
 }
 
-##? yuppssh-port [-L LOCAL] [-o] [user@]HOST [PORT] [SSH_ARGS...] - reach a port on HOST (a web UI, an API) at localhost here, over ssh -L
+##? yuppssh-port [-i KEY] [-L LOCAL] [-o] [user@]HOST [PORT] [SSH_ARGS...] - reach a port on HOST (a web UI, an API) at localhost here, over ssh -L
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? Without PORT, lists what listens on HOST and picks with fzf.
 ##? -L  local port (default PORT, or 10000+PORT below 1024)
 ##? -o  open http://localhost:LOCAL in the browser
@@ -581,15 +614,15 @@ function yuppssh-port() {
     setopt extended_glob
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-port [-L LOCAL] [-o] [user@]HOST [PORT] [SSH_ARGS...] | yuppssh-port [-k [LOCAL]]'
-    zparseopts -D -F -A opts L: o k 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local usage='usage: yuppssh-port [-i KEY] [-L LOCAL] [-o] [user@]HOST [PORT] [SSH_ARGS...] | yuppssh-port [-k [LOCAL]]'
+    zparseopts -D -F -A opts L: o k i: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
     local dir=${XDG_RUNTIME_DIR:-/tmp} sock info local_port
     local -a socks
 
     if (( ${+opts[-k]} )) || (( ! $# )); then
         local want=${opts[-L]:-$1}
         if [[ -n $want && $want != <1-65535> ]]; then
-            print -u2 -r -- $usage
+            _zc_yuppssh_usage $usage
             return 2
         fi
         socks=($dir/yuppssh-port-${want:-<->}.sock(N))
@@ -625,9 +658,10 @@ function yuppssh-port() {
         port=$1
         shift
     elif [[ -n $1 && $1 != -* ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
+    (( ${+opts[-i]} )) && set -- -i ${opts[-i]} "$@"
     local target=localhost
     if [[ -z $port ]]; then
         _zc_yuppssh_pick_port $host "$@" || return
@@ -636,7 +670,7 @@ function yuppssh-port() {
     local_port=${opts[-L]:-$port}
     (( ! ${+opts[-L]} && port < 1024 )) && local_port=$(( 10000 + port ))
     if [[ $local_port != <1-65535> ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     sock=$dir/yuppssh-port-$local_port.sock
@@ -704,17 +738,27 @@ function _zc_yuppssh_pick_port() {
     fi
 }
 
-##? yuppssh-time [user@]HOST [SSH_ARGS...] - set HOST's clock from this machine's (an offline HOST drifts, and HTTPS then fails); asks for HOST's sudo password
+##? yuppssh-time [-i KEY] [user@]HOST [SSH_ARGS...] - set HOST's clock from this machine's (an offline HOST drifts, and HTTPS then fails); asks for HOST's sudo password
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? Also writes the hardware clock where HOST has one.
 function yuppssh-time() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -a key
+    if [[ $1 == -i ]] && (( $# > 1 )); then
+        key=(-i $2)
+        shift 2
+    elif [[ $1 == -i?* ]]; then
+        key=($1)
+        shift
+    fi
     if (( ! $# )) || [[ $1 == -* ]]; then
-        print -u2 -r -- 'usage: yuppssh-time [user@]HOST [SSH_ARGS...]'
+        _zc_yuppssh_usage 'usage: yuppssh-time [-i KEY] [user@]HOST [SSH_ARGS...]'
         return 2
     fi
     local host=$1 there
     shift
+    set -- $key "$@"
     zmodload -F zsh/datetime p:EPOCHREALTIME
     # The offset is measured first, so the time is right whenever sudo's
     # password prompt is answered.
@@ -738,8 +782,9 @@ function yuppssh-time() {
     }
 }
 
-##? yuppssh-pcap [-i IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...] - capture packets on HOST with tcpdump and watch them live in Wireshark here
-##? -i  interface on HOST (default any)
+##? yuppssh-pcap [-i KEY] [-I|--interface IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...] - capture packets on HOST with tcpdump and watch them live in Wireshark here
+##? -i KEY  ssh identity file (other ssh options go after HOST)
+##? -I, --interface IFACE  interface on HOST (default any)
 ##? -w  write a pcap file instead (- for stdout, e.g. | tshark -r -); the
 ##?     default without Wireshark or a display is HOST-DATE.pcap here
 ##? FILTER is a tcpdump filter, e.g. `yuppssh-pcap jetson port 8554`. This
@@ -750,17 +795,19 @@ function yuppssh-pcap() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-pcap [-i IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...]'
-    zparseopts -D -F -A opts i: w: 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local usage='usage: yuppssh-pcap [-i KEY] [-I|--interface IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...]'
+    zparseopts -D -F -A opts I: -interface: i: w: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
     if (( ! $# )); then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     local host=$1
     shift
     integer sep=${@[(i)--]}
     local -a filter=("${@[1,sep-1]}") ssh_args=("${@[sep+1,-1]}")
-    local iface=${opts[-i]:-any} out=${opts[-w]-}
+    (( ${+opts[-i]} )) && ssh_args=(-i ${opts[-i]} $ssh_args)
+    # --interface=IFACE comes as "=IFACE".
+    local iface=${${opts[-I]:-${opts[--interface]#=}}:-any} out=${opts[-w]-}
     if [[ -z $out ]] && { (( ! ${+commands[wireshark]} )) || [[ -z $DISPLAY && -z $WAYLAND_DISPLAY ]] }; then
         zmodload -F zsh/datetime b:strftime
         strftime -s out '%Y%m%d-%H%M%S' $EPOCHSECONDS
@@ -800,7 +847,8 @@ exec "$@" sh -c "$cap" sh "$t" '${(qq)iface}' "$f" $PPID'
     fi
 }
 
-##? yuppssh-mount [user@]HOST [PATH] [SSHFS_ARGS...] - mount HOST's PATH (default its home) at ~/mnt/HOST with sshfs
+##? yuppssh-mount [-i KEY] [user@]HOST [PATH] [SSHFS_ARGS...] - mount HOST's PATH (default its home) at ~/mnt/HOST with sshfs
+##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? A second PATH from one HOST goes to ~/mnt/HOST-NAME (NAME: PATH's last
 ##? part). A stale mount (HOST went away) is remounted. SSHFS_ARGS go to sshfs,
 ##? e.g. -o ProxyJump=jump or -p 2222. $YUPPSSH_MNT moves ~/mnt.
@@ -809,13 +857,21 @@ exec "$@" sh -c "$cap" sh "$t" '${(qq)iface}' "$f" $PPID'
 function yuppssh-mount() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
-    local base=${YUPPSSH_MNT:-$HOME/mnt} usage='usage: yuppssh-mount [user@]HOST [PATH] [SSHFS_ARGS...] | yuppssh-mount [-k [HOST|DIR]]'
+    local base=${YUPPSSH_MNT:-$HOME/mnt} usage='usage: yuppssh-mount [-i KEY] [user@]HOST [PATH] [SSHFS_ARGS...] | yuppssh-mount [-k [HOST|DIR]]'
     local line src dir
     local -a mounts
     # Mounts under $base: "SOURCE TARGET" (findmnt escapes spaces as \x20).
     mounts=(${(f)"$(command findmnt -rn -t fuse.sshfs -o SOURCE,TARGET 2>/dev/null)"})
     mounts=(${(M)mounts:#* $base/*})
 
+    local -a key
+    if [[ $1 == -i ]] && (( $# > 1 )); then
+        key=(-o IdentityFile=${2:a})
+        shift 2
+    elif [[ $1 == -i?* ]]; then
+        key=(-o IdentityFile=${${1#-i}:a})
+        shift
+    fi
     if [[ $1 == -k ]] || (( ! $# )); then
         local kill=0 want=${2:-}
         [[ $1 == -k ]] && kill=1
@@ -842,7 +898,7 @@ function yuppssh-mount() {
         return 0
     fi
     if [[ $1 == -* ]]; then
-        print -u2 -r -- $usage
+        _zc_yuppssh_usage $usage
         return 2
     fi
     if (( ! ${+commands[sshfs]} )); then
@@ -872,7 +928,7 @@ function yuppssh-mount() {
     command sshfs $host:$rpath $dir \
         -o ControlMaster=no,ControlPath=none \
         -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3 \
-        -o idmap=user,auto_cache,Compression=no "$@" || {
+        -o idmap=user,auto_cache,Compression=no $key "$@" || {
         rmdir -- $dir 2>/dev/null
         print -u2 -r -- "yuppssh-mount: sshfs $host:$rpath failed"
         return 1
