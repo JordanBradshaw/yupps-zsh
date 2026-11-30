@@ -13,6 +13,7 @@ when its tool (eza, lsd, bat, tspin, delta, ...) is installed.
 | `zshrc.d/` | aliases, the `_zc_init_cache` helper, completions | `yupps.plugin.zsh` |
 | `zstyles.d/` | completion, fzf-tab, ssh-agent and zshrinkwrap zstyles | `yupps.plugin.zsh` |
 | `themes/` | `yupps.zsh-theme`, `yupps-classic.zsh-theme` | `$ZSH_CUSTOM/themes` loaders |
+| `bin/`, `share/` | helper scripts and data files (htop layout, the files `yuppssh-proxy-shell` sends to a host) | the functions that use them |
 
 `yupps.plugin.zsh` sources `functions.d`, `zshrc.d` and `zstyles.d`, in that
 order and each in name order; files starting with `~` are skipped. Load it

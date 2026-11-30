@@ -212,6 +212,13 @@ function _zc_yuppssh_share() {
     '*:ssh argument:_files'
 }
 
+function _zc_yuppssh_proxy_shell() {
+  _arguments -S \
+    '-p[proxy port, here and on the host]:port' \
+    '1:host:_ssh_hosts' \
+    '*:ssh argument:_files'
+}
+
 # yuppssh COMMAND: the yuppssh-* functions, then COMMAND's own completion.
 function _zc_yuppssh() {
   if (( CURRENT == 2 )); then
@@ -256,6 +263,7 @@ function _zc_completion_setup() {
   compdef _zc_yuppssh_vpn yuppssh-vpn
   compdef _zc_yuppssh_browser yuppssh-browser
   compdef _zc_yuppssh_share yuppssh-share
+  compdef _zc_yuppssh_proxy_shell yuppssh-proxy-shell
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

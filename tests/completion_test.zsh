@@ -256,6 +256,7 @@ test_setup_registers_repo_functions() {
   assert_eq "$_comps[yuppssh-vpn]" "_zc_yuppssh_vpn" yuppssh-vpn
   assert_eq "$_comps[yuppssh-browser]" "_zc_yuppssh_browser" yuppssh-browser
   assert_eq "$_comps[yuppssh-share]" "_zc_yuppssh_share" yuppssh-share
+  assert_eq "$_comps[yuppssh-proxy-shell]" "_zc_yuppssh_proxy_shell" yuppssh-proxy-shell
 }
 
 test_setup_tree_prefers_eza_completion() {

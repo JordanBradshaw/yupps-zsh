@@ -1,0 +1,32 @@
+#!/bin/sh
+# yuppssh-proxy-shell: bin/TOOL links here on the host. Say how TOOL reaches
+# the internet, then run the real TOOL (apt and apt-get get the proxy as
+# options, which survive sudo; the proxy variables don't).
+tool=${0##*/} dir=${0%/*}
+PATH=$(printf '%s' ":$PATH:" | sed "s|:$dir:|:|g; s|^:||; s|:\$||")
+url=http://127.0.0.1:@PORT@
+dropin=/etc/systemd/system/docker.service.d/yuppssh-proxy.conf
+case $tool in
+    apt | apt-get)
+        note="its proxy options ($url)"
+        set -- -o "Acquire::http::Proxy=$url" -o "Acquire::https::Proxy=$url" "$@" ;;
+    docker)
+        if [ -e "$dropin" ]; then
+            note="the docker daemon's proxy (docker-proxy-off undoes it)"
+        else
+            note="nothing: the daemon pulls; run docker-proxy-on first"
+        fi ;;
+    *)
+        if [ -n "${https_proxy:-}" ]; then
+            note="https_proxy=$https_proxy"
+            [ "$tool" = git ] && [ -n "${GIT_SSH_COMMAND:-}" ] && note="$note and GIT_SSH_COMMAND"
+        else
+            note="nothing: no proxy variables here (sudo drops them; use sudo -E)"
+        fi ;;
+esac
+c= n=
+if [ -t 2 ]; then
+    c=$(printf '\033[1;33m') n=$(printf '\033[0m')
+fi
+printf '%s[yuppssh-proxy]%s %s via %s\n' "$c" "$n" "$tool" "$note" >&2
+exec "$tool" "$@"

@@ -3,8 +3,10 @@
 # machine's internet with an offline host. `yuppssh --help` lists them;
 # `yuppssh NAME ARGS...` runs yuppssh-NAME.
 
-# This plugin's bin/, for zc-docker-ssh.
+# This plugin's bin/, for zc-docker-ssh, and share/yuppssh-proxy, the files
+# yuppssh-proxy-shell sends to the host.
 typeset -g _zc_remote_bin=${${(%):-%x}:A:h:h}/bin
+typeset -g _zc_remote_proxy=${${(%):-%x}:A:h:h}/share/yuppssh-proxy
 
 ##? _zc_yuppssh_notes NAME - print NAME's ##? notes (from zhelp's index)
 function _zc_yuppssh_notes() {
@@ -454,19 +456,8 @@ function yuppssh-share() {
     fi
 
     if ! pid=$(_zc_yuppssh_pid $pidfile); then
-        # auto: one listener for HTTP and SOCKS. Loopback only; HOST reaches it
-        # through the ssh forward.
-        command gost -L auto://127.0.0.1:$port </dev/null >/dev/null 2>&1 &!
-        pid=$!
-        print -r -- $pid >| $pidfile
-        zmodload zsh/zselect
-        zselect -t 30
-        if ! kill -0 $pid 2>/dev/null; then
-            zmodload -F zsh/files b:zf_rm
-            zf_rm -f -- $pidfile
-            print -u2 "yuppssh-share: gost failed to listen on 127.0.0.1:$port (port in use?)"
-            return 1
-        fi
+        _zc_yuppssh_gost $0 $port $pidfile || return 1
+        pid=$REPLY
     fi
     command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
         -R 127.0.0.1:$port:127.0.0.1:$port "$@" $host || {
@@ -478,6 +469,86 @@ function yuppssh-share() {
     }
     print -r -- "yuppssh-share: $host reaches the internet through this machine on its 127.0.0.1:$port"
     _zc_yuppssh_share_hints $host $port "$kill_cmd"
+}
+
+##? _zc_yuppssh_gost NAME PORT PIDFILE - start gost's HTTP and SOCKS5 proxy on 127.0.0.1:PORT; $REPLY is its pid, kept in PIDFILE
+function _zc_yuppssh_gost() {
+    # auto: one listener for HTTP and SOCKS. Loopback only; the host reaches
+    # it through the ssh forward.
+    command gost -L auto://127.0.0.1:$2 </dev/null >/dev/null 2>&1 &!
+    REPLY=$!
+    print -r -- $REPLY >| $3
+    zmodload zsh/zselect
+    zselect -t 30
+    if ! kill -0 $REPLY 2>/dev/null; then
+        zmodload -F zsh/files b:zf_rm
+        zf_rm -f -- $3
+        print -u2 "$1: gost failed to listen on 127.0.0.1:$2 (port in use? try -p)"
+        return 1
+    fi
+}
+
+##? yuppssh-proxy-shell [-p PORT] [user@]HOST [SSH_ARGS...] - a shell on HOST (no internet of its own) that reaches the internet through this machine; exit it to close the proxy
+##? -p  port, here and on HOST (default 3129; yuppssh-share uses 3128)
+##? The shell is bash, with your ~/.bashrc, plus: the proxy variables; apt,
+##? apt-get, git, curl, wget, pip, pip3, podman and docker (those HOST has)
+##? wrapped so they print a [yuppssh-proxy] line saying how they connect, also
+##? under sudo, which keeps apt's proxy options but drops the variables;
+##? GIT_SSH_COMMAND through OpenBSD nc or socat; docker-proxy-on/off for docker
+##? pull (a systemd drop-in, undone on exit); a [yuppssh-proxy] prompt and a
+##? banner (`yuppssh-proxy` prints it again). Nothing stays on HOST: the files
+##? are in a temp dir removed on exit. Needs gost here, bash on HOST.
+##? SSH_ARGS go to ssh before HOST, e.g. -A to use this machine's keys for git.
+function yuppssh-proxy-shell() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-proxy-shell [-p PORT] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts p: 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local port=${opts[-p]:-3129}
+    if [[ $port != <1-65535> ]] || (( ! $# )); then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local host=$1
+    shift
+    if (( ! ${+commands[gost]} )); then
+        print -u2 "yuppssh-proxy-shell: gost not found (https://github.com/go-gost/gost)"
+        return 127
+    fi
+    local rc wrap
+    { rc=$(<$_zc_remote_proxy/rc.bash) && wrap=$(<$_zc_remote_proxy/wrap.sh) } 2>/dev/null || {
+        print -u2 "yuppssh-proxy-shell: missing $_zc_remote_proxy"
+        return 1
+    }
+    rc=${${rc//@PORT@/$port}//@ORIGIN@/${HOST%%.*}} wrap=${wrap//@PORT@/$port}
+    # Run by sh on HOST: the files in a temp dir, links for the tools HOST
+    # has, then the shell; the dir goes when it ends, however it ends.
+    local remote='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
+trap '\''rm -rf "$d"'\'' EXIT HUP INT TERM
+mkdir "$d/bin" &&
+printf "%s\n" '${(qq)rc}' >"$d/rc" &&
+printf "%s\n" '${(qq)wrap}' >"$d/bin/.wrap" &&
+chmod 755 "$d/bin/.wrap" || exit 1
+for t in apt apt-get git curl wget pip pip3 podman docker; do
+    command -v "$t" >/dev/null 2>&1 && ln -s .wrap "$d/bin/$t"
+done
+command -v bash >/dev/null 2>&1 || { echo "yuppssh-proxy-shell: no bash here" >&2; exit 1; }
+bash --rcfile "$d/rc" -i'
+
+    local pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-proxy-shell-$port.pid pid
+    _zc_yuppssh_gost $0 $port $pidfile || return 1
+    pid=$REPLY
+    print -r -- "yuppssh-proxy-shell: shell on $host with internet through this machine (127.0.0.1:$port); exit it to close the proxy"
+    integer status_
+    command ssh -t -o ExitOnForwardFailure=yes \
+        -R 127.0.0.1:$port:127.0.0.1:$port "$@" $host "sh -c ${(qq)remote}"
+    status_=$?
+    kill $pid 2>/dev/null
+    zmodload -F zsh/files b:zf_rm
+    zf_rm -f -- $pidfile
+    print -r -- "yuppssh-proxy-shell: closed the proxy for $host"
+    return status_
 }
 
 ##? _zc_yuppssh_share_hints HOST PORT STOP - print what to run on HOST to use a share on PORT

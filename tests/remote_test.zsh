@@ -566,7 +566,7 @@ test_yuppssh_help_lists_helpers_and_their_notes() {
   load_conf
   local out=$(yuppssh --help)
   local name
-  for name in code gui vpn browser share; do
+  for name in code gui vpn browser share proxy-shell; do
     [[ $out == *$'\n'"  $name "* ]] || fail "$name not listed: $out"
   done
   [[ $out == *'--xpra-keep  xpra session'* ]] || fail "no yuppssh-gui notes"
@@ -592,7 +592,7 @@ test_yuppssh_unknown_subcommand() {
 test_helpers_show_their_notes_on_help() {
   load_conf
   local name
-  for name in code gui vpn browser share; do
+  for name in code gui vpn browser share proxy-shell; do
     [[ $(yuppssh-$name --help) == "yuppssh-$name "*' - '* ]] || fail "$name --help: $(yuppssh-$name --help)"
   done
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
@@ -689,6 +689,103 @@ test_share_usage_and_missing_gost() {
   yuppssh-share 2>/dev/null; assert_eq $? 2 "no host"
   yuppssh-share -p 0 box 2>/dev/null; assert_eq $? 2 "bad port"
   yuppssh-share box 2>/dev/null; assert_eq $? 127 "no gost"
+}
+
+# yuppssh-proxy-shell: ssh's stub logs its arguments (all but the remote
+# command) and, unless $SANDBOX/ssh-skip exists, runs the remote command with
+# sh as the host would, HOME in the sandbox. sudo's stub drops the proxy
+# variables like the real one; tool stubs print their arguments and proxy.
+stub_proxy_shell() {
+  stub_cmd gost 'echo "$*" > '$SANDBOX'/gost.log; exec /bin/sleep 30'
+  stub_cmd ssh 'n=$#; i=0; args=; last=
+for a; do i=$((i+1)); if [ $i -lt $n ]; then args="$args $a"; else last=$a; fi; done
+echo "${args# }" > '$SANDBOX'/ssh.log
+[ -e '$SANDBOX'/ssh-skip ] && exit ${SSH_STATUS:-0}
+HOME='$SANDBOX'/remote /bin/sh -c "$last"'
+  stub_cmd sudo 'exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "$@"'
+  local t
+  for t in apt curl git; do
+    stub_cmd $t "echo \"$t \$* https_proxy=\${https_proxy:-}\""
+  done
+  for t in sh bash mktemp mkdir chmod ln rm sed env dirname grep cat sleep ls; do
+    /bin/ln -sf ${commands[$t]:-/bin/$t} $STUB_BIN/$t
+  done
+  /bin/mkdir -p $SANDBOX/remote
+}
+
+test_proxy_shell_ssh_args_and_gost() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  : >| $SANDBOX/ssh-skip
+  SSH_STATUS=3 yuppssh-proxy-shell me@box -J jump >/dev/null
+  assert_eq $? 3 "ssh's status"
+  assert_eq "$(<$SANDBOX/ssh.log)" \
+    "-t -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -J jump me@box" ssh
+  assert_eq "$(<$SANDBOX/gost.log)" "-L auto://127.0.0.1:3129" gost
+  [[ ! -e $SANDBOX/yuppssh-proxy-shell-3129.pid ]] || fail "pidfile left"
+}
+
+test_proxy_shell_stops_gost_on_exit() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  : >| $SANDBOX/ssh-skip
+  function _zc_yuppssh_gost() { /bin/sleep 30 &! ; REPLY=$!; print $REPLY >| $SANDBOX/gost.pid }
+  yuppssh-proxy-shell -p 4000 box >/dev/null
+  local pid=$(<$SANDBOX/gost.pid)
+  zmodload zsh/zselect; zselect -t 20
+  kill -0 $pid 2>/dev/null && { kill $pid; fail "gost still running" }
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 box" ]] || fail "port: $(<$SANDBOX/ssh.log)"
+}
+
+test_proxy_shell_wraps_tools_and_cleans_up() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  local out
+  out=$(print -l 'apt update' 'sudo apt install x' 'curl a' 'sudo curl b' 'git pull' \
+    'echo "DIR=$_yp_dir"' 'echo "PS=$PS1"' exit | yuppssh-proxy-shell -p 3199 box 2>&1)
+  local url=http://127.0.0.1:3199
+  [[ $out == *"[yuppssh-proxy]"*" this shell reaches the internet through "*"($url)"* ]] || fail "no banner: $out"
+  [[ $out == *"proxied, also under sudo: apt curl git"$'\n'* ]] || fail "tools: $out"
+  [[ $out == *"[yuppssh-proxy] apt via its proxy options ($url)"$'\n'"apt -o Acquire::http::Proxy=$url -o Acquire::https::Proxy=$url update https_proxy=$url"* ]] || fail "apt: $out"
+  [[ $out == *"apt -o Acquire::http::Proxy=$url -o Acquire::https::Proxy=$url install x https_proxy="$'\n'* ]] || fail "sudo apt: $out"
+  [[ $out == *"[yuppssh-proxy] curl via https_proxy=$url"$'\n'"curl a https_proxy=$url"* ]] || fail "curl: $out"
+  [[ $out == *"[yuppssh-proxy] curl via nothing: no proxy variables here (sudo drops them; use sudo -E)"* ]] || fail "sudo curl: $out"
+  [[ $out == *"[yuppssh-proxy] git via https_proxy=$url"* ]] || fail "git: $out"
+  [[ $out == *'PS=\[\e[1;33m\][yuppssh-proxy]\[\e[0m\] '* ]] || fail "prompt: $out"
+  [[ $out == *"docker pull: no docker here"* ]] || fail "docker: $out"
+  local d=${${(M)${(f)out}:#DIR=*}#DIR=}
+  [[ $d == /tmp/yuppssh-proxy.* ]] || fail "dir: [$d]"
+  [[ ! -e $d ]] || { /bin/rm -rf $d; fail "temp dir left" }
+  [[ $out == *"yuppssh-proxy-shell: closed the proxy for box" ]] || fail "no close notice: $out"
+}
+
+test_proxy_shell_docker_needs_docker_proxy_on() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_cmd docker 'echo "docker $*"'
+  local out
+  out=$(print -l 'docker pull x' 'type docker-proxy-on >/dev/null && echo HAS-ON' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"docker pull: docker-proxy-on (restarts docker"* ]] || fail "banner: $out"
+  [[ $out == *"[yuppssh-proxy] docker via nothing: the daemon pulls; run docker-proxy-on first"* ]] || fail "note: $out"
+  [[ $out == *HAS-ON* ]] || fail "no docker-proxy-on"
+}
+
+test_proxy_shell_gost_fails() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_cmd gost 'exit 1'
+  local err
+  err=$(yuppssh-proxy-shell box 2>&1 >/dev/null)
+  assert_eq $? 1 status
+  [[ $err == *'yuppssh-proxy-shell: gost failed'* ]] || fail "error: [$err]"
+  [[ ! -e $SANDBOX/ssh.log ]] || fail "ran ssh"
+}
+
+test_proxy_shell_usage_and_missing_gost() {
+  load_conf --no-stubs
+  yuppssh-proxy-shell 2>/dev/null; assert_eq $? 2 "no host"
+  yuppssh-proxy-shell -p x box 2>/dev/null; assert_eq $? 2 "bad port"
+  yuppssh-proxy-shell box 2>/dev/null; assert_eq $? 127 "no gost"
 }
 
 test_zc_docker_ssh_runs_command_in_container() {
