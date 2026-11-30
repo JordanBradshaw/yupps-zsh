@@ -620,6 +620,10 @@ test_share_starts_proxy_and_reverse_forward() {
   assert_eq "${${(f)"$(<$SANDBOX/ssh.log)"}[-1]}" \
     "-fN -M -S $SANDBOX/yuppssh-share-3128.sock -o ExitOnForwardFailure=yes -R 127.0.0.1:3128:127.0.0.1:3128 -J jump me@box" ssh
   [[ $out == *"export http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128"* ]] || fail "no exports: [$out]"
+  [[ $out == *"export GIT_SSH_COMMAND='ssh -o ProxyCommand=\"nc -X 5 -x 127.0.0.1:3128 %h %p\"'"* ]] || fail "no git ssh: [$out]"
+  [[ $out == *"sudo apt -o Acquire::http::Proxy=http://127.0.0.1:3128 -o Acquire::https::Proxy=http://127.0.0.1:3128 update"* ]] || fail "no apt: [$out]"
+  [[ $out == *'Environment="HTTP_PROXY=http://127.0.0.1:3128" "HTTPS_PROXY=http://127.0.0.1:3128"'*"sudo tee /etc/systemd/system/docker.service.d/yuppssh-proxy.conf"* ]] || fail "no docker: [$out]"
+  [[ $out == *"sudo rm /etc/systemd/system/docker.service.d/yuppssh-proxy.conf"* ]] || fail "no docker undo: [$out]"
   [[ $out == *"stop: yuppssh-share -k"(|$'\n'*) ]] || fail "no stop: [$out]"
   local pid=$(<$SANDBOX/yuppssh-share-3128.pid)
   kill -0 $pid 2>/dev/null || fail "gost not running"
@@ -650,7 +654,11 @@ test_share_reuses_running_share() {
   load_conf --no-stubs
   stub_share
   : >| $SANDBOX/up
-  yuppssh-share box >/dev/null || fail "failed"
+  local out
+  out=$(yuppssh-share -p 8080 box) || fail "failed"
+  [[ $out == *"already sharing on port 8080"* ]] || fail "no notice: [$out]"
+  [[ $out == *"nc -X 5 -x 127.0.0.1:8080 %h %p"* ]] || fail "no hints for the port: [$out]"
+  [[ $out == *"stop: yuppssh-share -k -p 8080" ]] || fail "no stop: [$out]"
   [[ ! -e $SANDBOX/gost.log ]] || fail "started gost"
   [[ $(<$SANDBOX/ssh.log) != *-fN* ]] || fail "second forward"
   return 0

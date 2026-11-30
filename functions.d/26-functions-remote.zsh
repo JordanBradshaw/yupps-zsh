@@ -398,8 +398,10 @@ function yuppssh-browser() {
 
 ##? yuppssh-share [-p PORT] [user@]HOST [SSH_ARGS...] - give HOST (no internet of its own) this machine's internet: a gost HTTP and SOCKS5 proxy here, reached from HOST's 127.0.0.1:PORT over ssh -R
 ##? -p  port, here and on HOST (default 3128)
-##? Prints the proxy variables to export on HOST (apt, pip, curl and git read
-##? them; for sudo apt use `sudo -E` or -o Acquire::http::Proxy=URL).
+##? Prints what to run on HOST to use it: proxy variables (curl, pip, podman,
+##? git over https), GIT_SSH_COMMAND for git over ssh (needs nc on HOST),
+##? sudo apt, and a systemd drop-in for docker pull (the daemon ignores the
+##? shell's variables; restarting it restarts its containers) with its undo.
 ##? SSH_ARGS go to ssh before HOST. A share already on PORT is left as is.
 ##? `yuppssh-share -k [-p PORT]` stops it. Needs gost here; HOST needs only sshd.
 function yuppssh-share() {
@@ -446,7 +448,8 @@ function yuppssh-share() {
         return 127
     fi
     if command ssh -S $sock -O check yuppssh-share >/dev/null 2>&1; then
-        print -r -- "yuppssh-share: already sharing on port $port; \`$kill_cmd\` stops it"
+        print -r -- "yuppssh-share: already sharing on port $port"
+        _zc_yuppssh_share_hints $host $port "$kill_cmd"
         return 0
     fi
 
@@ -473,9 +476,24 @@ function yuppssh-share() {
         print -u2 "yuppssh-share: forward to $host failed"
         return 1
     }
-    local url=http://127.0.0.1:$port
     print -r -- "yuppssh-share: $host reaches the internet through this machine on its 127.0.0.1:$port"
+    _zc_yuppssh_share_hints $host $port "$kill_cmd"
+}
+
+##? _zc_yuppssh_share_hints HOST PORT STOP - print what to run on HOST to use a share on PORT
+function _zc_yuppssh_share_hints() {
+    local host=$1 port=$2 url=http://127.0.0.1:$2
+    local dropin=/etc/systemd/system/docker.service.d/yuppssh-proxy.conf
     print -r -- "on $host:"
-    print -r -- "  export http_proxy=$url https_proxy=$url HTTP_PROXY=$url HTTPS_PROXY=$url all_proxy=socks5h://127.0.0.1:$port"
-    print -r -- "stop: $kill_cmd"
+    print -r -- "  shell (curl, pip, podman, git over https):"
+    print -r -- "    export http_proxy=$url https_proxy=$url HTTP_PROXY=$url HTTPS_PROXY=$url all_proxy=socks5h://127.0.0.1:$port no_proxy=localhost,127.0.0.1"
+    print -r -- "  git over ssh (needs nc on $host):"
+    print -r -- "    export GIT_SSH_COMMAND='ssh -o ProxyCommand=\"nc -X 5 -x 127.0.0.1:$port %h %p\"'"
+    print -r -- "  sudo apt:"
+    print -r -- "    sudo apt -o Acquire::http::Proxy=$url -o Acquire::https::Proxy=$url update"
+    print -r -- "  docker pull (restarts the daemon and its containers):"
+    print -r -- "    sudo mkdir -p ${dropin:h} && printf '[Service]\\nEnvironment=\"HTTP_PROXY=$url\" \"HTTPS_PROXY=$url\" \"NO_PROXY=localhost,127.0.0.1\"\\n' | sudo tee $dropin && sudo systemctl daemon-reload && sudo systemctl restart docker"
+    print -r -- "  undo docker (before stopping the share):"
+    print -r -- "    sudo rm $dropin && sudo systemctl daemon-reload && sudo systemctl restart docker"
+    print -r -- "stop: $3"
 }
