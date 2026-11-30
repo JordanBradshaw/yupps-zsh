@@ -293,7 +293,13 @@ test_printenv_pid_usage() {
 start_env_proc() {
   /usr/bin/env -i "$@" /bin/sleep 30 &
   REPLY=$!
-  /bin/sleep 0.2
+  # Wait for env to exec sleep: until then /proc shows env's command line
+  # and environment (a fixed delay lost that race on a busy machine).
+  integer i
+  for (( i = 0; i < 200; i++ )); do
+    [[ $(</proc/$REPLY/cmdline) == /bin/sleep* ]] 2>/dev/null && return
+    /bin/sleep 0.01
+  done
 }
 
 test_printenv_pid_sorted_by_name() {
