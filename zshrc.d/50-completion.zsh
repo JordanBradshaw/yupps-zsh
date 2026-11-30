@@ -265,6 +265,19 @@ function _zc_yuppssh_mount() {
     '*:sshfs argument'
 }
 
+function _zc_yuppssh_ros() {
+  _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
+    '-d[ROS_DOMAIN_ID on the host (default 0)]:domain' \
+    '-D[ROS_DOMAIN_ID here]:domain' \
+    '(--deny)--allow=[bridge only names matching REGEX]:regex' \
+    '(--allow)--deny=[bridge all but names matching REGEX]:regex' \
+    '-p[port of the bridges link]:port' \
+    '-k[close the link]' \
+    '1:host:_ssh_hosts' \
+    '*:ssh argument:_files'
+}
+
 # yuppssh COMMAND: the yuppssh-* functions, then COMMAND's own completion.
 function _zc_yuppssh() {
   if (( CURRENT == 2 )); then
@@ -314,6 +327,7 @@ function _zc_completion_setup() {
   compdef _zc_yuppssh_time yuppssh-time
   compdef _zc_yuppssh_pcap yuppssh-pcap
   compdef _zc_yuppssh_mount yuppssh-mount
+  compdef _zc_yuppssh_ros yuppssh-ros
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

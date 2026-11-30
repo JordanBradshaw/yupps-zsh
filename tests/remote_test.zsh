@@ -566,7 +566,7 @@ test_yuppssh_help_lists_helpers_and_their_notes() {
   load_conf
   local out=$(yuppssh --help)
   local name
-  for name in code gui vpn browser share proxy-shell port time pcap mount; do
+  for name in code gui vpn browser share proxy-shell port time pcap mount ros; do
     [[ $out == *$'\n'"  $name "* ]] || fail "$name not listed: $out"
   done
   [[ $out == *'--xpra-keep  xpra session'* ]] || fail "no yuppssh-gui notes"
@@ -592,7 +592,7 @@ test_yuppssh_unknown_subcommand() {
 test_helpers_show_their_notes_on_help() {
   load_conf
   local name
-  for name in code gui vpn browser share proxy-shell port time pcap mount; do
+  for name in code gui vpn browser share proxy-shell port time pcap mount ros; do
     [[ $(yuppssh-$name --help) == "yuppssh-$name "*' - '* ]] || fail "$name --help: $(yuppssh-$name --help)"
   done
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
@@ -720,7 +720,7 @@ test_proxy_shell_ssh_args_and_gost() {
   SSH_STATUS=3 yuppssh-proxy-shell me@box -J jump >/dev/null
   assert_eq $? 3 "ssh's status"
   assert_eq "$(<$SANDBOX/ssh.log)" \
-    "-t -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -J jump me@box" ssh
+    "-t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -J jump me@box" ssh
   assert_eq "$(<$SANDBOX/gost.log)" "-L auto://127.0.0.1:3129" gost
   [[ ! -e $SANDBOX/yuppssh-proxy-shell-3129.pid ]] || fail "pidfile left"
 }
@@ -1135,6 +1135,104 @@ test_usage_says_where_ssh_options_go() {
   load_conf --no-stubs
   local err=$(yuppssh-proxy-shell -J jump box 2>&1)
   [[ $err == *'usage: yuppssh-proxy-shell [-i KEY]'*'other ssh options after it'* ]] || fail "err: $err"
+}
+
+# yuppssh-ros: fake bridges in the sandbox cache; ssh's stub logs each call
+# (stdin size for the upload) and plays the master, uname and mktemp parts.
+stub_ros() {
+  local a
+  for a in x86_64 aarch64; do
+    /bin/mkdir -p $XDG_CACHE_HOME/yuppssh-ros/1.10.2/$a
+    print -r -- "bridge-$a" >| $XDG_CACHE_HOME/yuppssh-ros/1.10.2/$a/zenoh-bridge-ros2dds
+    /bin/chmod +x $XDG_CACHE_HOME/yuppssh-ros/1.10.2/$a/zenoh-bridge-ros2dds
+  done
+  # The local bridge: logs its arguments, then stays up like the real one.
+  print -r -- '#!/bin/sh
+echo "$*" > '$SANDBOX'/local-bridge.args
+exec /bin/sleep 30' >| $XDG_CACHE_HOME/yuppssh-ros/1.10.2/x86_64/zenoh-bridge-ros2dds
+  stub_cmd ssh 'echo "$*" >> '$SANDBOX'/ssh.log
+case " $* " in
+  *" -O check "*) [ -e '$SANDBOX'/up ] ;;
+  *" -O exit "*) /bin/rm -f '$SANDBOX'/up ;;
+  *" -fNM "*) [ -e '$SANDBOX'/ssh-fails ] && exit 255; : > '$SANDBOX'/up ;;
+  *" uname -m "*) echo aarch64 ;;
+  *"mktemp -d /tmp/yuppssh-ros."*) cat > '$SANDBOX'/uploaded; echo /tmp/yuppssh-ros.abc123 ;;
+  *) printf "%s" "$*" > '$SANDBOX'/run.cmd ;;
+esac'
+  stub_cmd uname 'echo x86_64'
+  stub_cmd curl 'exit 1'
+  /bin/ln -sf /bin/cat $STUB_BIN/cat
+  /bin/ln -sf /usr/bin/tail $STUB_BIN/tail
+  rehash
+}
+
+test_ros_starts_both_bridges() {
+  load_conf --no-stubs
+  stub_ros
+  local out
+  out=$(yuppssh-ros -i /k -d 0 -D 42 root@jet -J j) || fail "failed: $out"
+  local -a log=(${(f)"$(<$SANDBOX/ssh.log)"})
+  assert_eq "$log[2]" "-fNM -S $SANDBOX/yuppssh-ros.sock -o ExitOnForwardFailure=yes -L 127.0.0.1:17447:127.0.0.1:17447 -i /k -J j root@jet" master
+  assert_eq "$(<$SANDBOX/uploaded)" "bridge-aarch64" "uploaded the host's build"
+  local run=$(<$SANDBOX/run.cmd)
+  [[ $run == "-S $SANDBOX/yuppssh-ros.sock root@jet sh -c "* ]] || fail "run: $run"
+  [[ $run == *"/tmp/yuppssh-ros.abc123"* ]] || fail "dir: $run"
+  [[ $run == *"-d 0 --ros-localhost-only"*"--no-multicast-scouting -l tcp/127.0.0.1:17447"* ]] || fail "remote args: $run"
+  [[ $run == *'rm -rf'* ]] || fail "no cleanup: $run"
+  zmodload zsh/zselect; zselect -t 30
+  assert_eq "$(<$SANDBOX/local-bridge.args)" \
+    "-c $SANDBOX/yuppssh-ros.json5 -d 42 --ros-localhost-only --no-multicast-scouting -l tcp/127.0.0.1:17448 -e tcp/127.0.0.1:17447 -r 127.0.0.1:17449" local
+  assert_eq "$(<$SANDBOX/yuppssh-ros.json5)" "{}" config
+  [[ $out == *"root@jet's ROS 2 (domain 0) is linked to domain 42 here"* ]] || fail "out: $out"
+  [[ $out == *"export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=1"* ]] || fail "env: $out"
+  [[ $out == *"docker run --net=host --ipc=host -e ROS_DOMAIN_ID=42"* ]] || fail "docker: $out"
+  kill $(<$SANDBOX/yuppssh-ros.pid)
+}
+
+test_ros_status_and_close() {
+  load_conf --no-stubs
+  stub_ros
+  yuppssh-ros box >/dev/null || fail start
+  local out=$(yuppssh-ros)
+  assert_eq "$out" "yuppssh-ros: box domain 0 <-> domain ${ROS_DOMAIN_ID:-0} here
+  bridge here: pid $(<$SANDBOX/yuppssh-ros.pid)" status
+  [[ $(yuppssh-ros box) == "yuppssh-ros: a link is already up"* ]] || fail "reuse"
+  local pid=$(<$SANDBOX/yuppssh-ros.pid)
+  out=$(yuppssh-ros -k)
+  [[ $out == "yuppssh-ros: closed the link to box; its bridge and files on box are gone" ]] || fail "close: $out"
+  zmodload zsh/zselect; zselect -t 20
+  kill -0 $pid 2>/dev/null && { kill $pid; fail "local bridge still running" }
+  [[ ! -e $SANDBOX/up && ! -e $SANDBOX/yuppssh-ros.info ]] || fail "left state"
+  yuppssh-ros -k 2>/dev/null; assert_eq $? 1 "second close"
+  yuppssh-ros 2>/dev/null; assert_eq $? 1 "status without link"
+}
+
+test_ros_allow_and_deny_config() {
+  load_conf --no-stubs
+  stub_ros
+  yuppssh-ros --deny 'image|"x"\d' box >/dev/null || fail start
+  local cfg=$(<$SANDBOX/yuppssh-ros.json5)
+  local re='".*(?:image|\"x\"\\d).*"'
+  assert_eq "$cfg" "{ plugins: { ros2dds: { deny: { publishers: [$re], subscribers: [$re], service_servers: [$re], service_clients: [$re], action_servers: [$re], action_clients: [$re] } } } }" cfg
+  [[ $(<$SANDBOX/run.cmd) == *'deny: { publishers'* ]] || fail "host config"
+  yuppssh-ros -k >/dev/null
+  yuppssh-ros --allow=/odom box >/dev/null || fail allow
+  [[ $(<$SANDBOX/yuppssh-ros.json5) == '{ plugins: { ros2dds: { allow: { publishers: [".*(?:/odom).*"],'* ]] || fail "allow: $(<$SANDBOX/yuppssh-ros.json5)"
+  yuppssh-ros -k >/dev/null
+  yuppssh-ros --allow a --deny b box 2>/dev/null; assert_eq $? 2 "both"
+}
+
+test_ros_failures() {
+  load_conf --no-stubs
+  stub_ros
+  yuppssh-ros -d 300 box 2>/dev/null; assert_eq $? 2 "bad domain"
+  : >| $SANDBOX/ssh-fails
+  local err=$(yuppssh-ros box 2>&1)
+  [[ $err == *"ssh to box failed"* ]] || fail "ssh: $err"
+  /bin/rm $SANDBOX/ssh-fails
+  stub_cmd uname 'echo riscv64'
+  err=$(yuppssh-ros box 2>&1)
+  [[ $err == *"no bridge build for riscv64"* ]] || fail "arch: $err"
 }
 
 test_zc_docker_ssh_runs_command_in_container() {

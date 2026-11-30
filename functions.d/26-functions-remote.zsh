@@ -3,10 +3,11 @@
 # machine's internet with an offline host. `yuppssh --help` lists them;
 # `yuppssh NAME ARGS...` runs yuppssh-NAME.
 
-# This plugin's bin/, for zc-docker-ssh, and share/yuppssh-proxy, the files
-# yuppssh-proxy-shell sends to the host.
+# This plugin's bin/, for zc-docker-ssh; share/yuppssh-proxy, the files
+# yuppssh-proxy-shell sends to the host; share/yuppssh-ros.
 typeset -g _zc_remote_bin=${${(%):-%x}:A:h:h}/bin
 typeset -g _zc_remote_proxy=${${(%):-%x}:A:h:h}/share/yuppssh-proxy
+typeset -g _zc_remote_ros=${${(%):-%x}:A:h:h}/share/yuppssh-ros
 
 ##? _zc_yuppssh_notes NAME - print NAME's ##? notes (from zhelp's index)
 function _zc_yuppssh_notes() {
@@ -574,7 +575,9 @@ bash --rcfile "$d/rc" -i'
     pid=$REPLY
     print -r -- "yuppssh-proxy-shell: shell on $host with internet through this machine (127.0.0.1:$port); exit it to close the proxy"
     integer status_
-    command ssh -t -o ExitOnForwardFailure=yes \
+    # Its own connection: on a shared one (ControlMaster) the -R forward
+    # would outlive this shell.
+    command ssh -t -o ControlPath=none -o ExitOnForwardFailure=yes \
         -R 127.0.0.1:$port:127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     kill $pid 2>/dev/null
@@ -949,4 +952,195 @@ function _zc_yuppssh_umount() {
     fi
     rmdir -- $1 2>/dev/null
     return 0
+}
+
+##? yuppssh-ros [-i KEY] [-d DOMAIN] [-D DOMAIN] [--allow REGEX | --deny REGEX] [-p PORT] [user@]HOST [SSH_ARGS...] - HOST's ROS 2 topics, services and actions here, through a zenoh bridge on each end linked over ssh
+##? -i KEY  ssh identity file (other ssh options go after HOST)
+##? -d  ROS_DOMAIN_ID on HOST (default 0)
+##? -D  ROS_DOMAIN_ID here (default $ROS_DOMAIN_ID, else 0)
+##? --allow REGEX  bridge only names matching REGEX (anywhere in the name,
+##?     like grep); --deny REGEX: all but those (e.g. --deny 'image|camera'
+##?     keeps the cameras on HOST)
+##? -p  port of the bridges' link, on HOST's and this machine's loopback
+##?     (default 17447; this machine also uses PORT+1 and PORT+2)
+##? Both ends use ROS_LOCALHOST_ONLY=1, so no node on either side changes and
+##? nothing reaches another network; HOST's nodes may use Fast DDS LARGE_DATA.
+##? HOST's bridge (zenoh-bridge-ros2dds, downloaded here once to
+##? ~/.cache/yuppssh-ros) is copied over ssh to a temp dir in /tmp on every
+##? start and deleted with it when the link closes; HOST needs no internet.
+##? `yuppssh-ros` shows the link; `yuppssh-ros -k` closes it.
+function yuppssh-ros() {
+    emulate -L zsh
+    setopt extended_glob
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-ros [-i KEY] [-d DOMAIN] [-D DOMAIN] [--allow REGEX | --deny REGEX] [-p PORT] [user@]HOST [SSH_ARGS...] | yuppssh-ros [-k]'
+    zparseopts -D -F -A opts i: d: D: p: -allow: -deny: k 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
+    local dir=${XDG_RUNTIME_DIR:-/tmp}
+    local sock=$dir/yuppssh-ros.sock info=$dir/yuppssh-ros.info pidfile=$dir/yuppssh-ros.pid
+    local -a meta
+    { meta=(${(f)"$(<$info)"}) } 2>/dev/null
+
+    if (( ${+opts[-k]} )); then
+        local pid stopped=
+        command ssh -S $sock -O check yuppssh-ros >/dev/null 2>&1 &&
+            command ssh -S $sock -O exit yuppssh-ros 2>/dev/null && stopped=1
+        if pid=$(_zc_yuppssh_pid $pidfile); then
+            kill $pid && stopped=1
+        fi
+        zmodload -F zsh/files b:zf_rm
+        zf_rm -f -- $pidfile $info
+        if [[ -z $stopped ]]; then
+            print -u2 "yuppssh-ros: no link"
+            return 1
+        fi
+        print -r -- "yuppssh-ros: closed the link${meta[1]:+ to $meta[1]}; its bridge and files on ${meta[1]:-the host} are gone"
+        return 0
+    fi
+    if (( ! $# )); then
+        if ! command ssh -S $sock -O check yuppssh-ros >/dev/null 2>&1; then
+            print -u2 "yuppssh-ros: no link (yuppssh-ros HOST starts one)"
+            return 1
+        fi
+        _zc_yuppssh_ros_status
+        return 0
+    fi
+
+    local host=$1
+    shift
+    local rdom=${opts[-d]:-0} ldom=${opts[-D]:-${ROS_DOMAIN_ID:-0}} port=${opts[-p]:-17447}
+    local allow=${opts[--allow]#=} deny=${opts[--deny]#=}
+    if [[ $rdom != <0-232> || $ldom != <0-232> || $port != <1-65533> ]] ||
+       { [[ -n $allow && -n $deny ]] }; then
+        _zc_yuppssh_usage $usage
+        [[ -n $allow && -n $deny ]] && print -u2 "  (--allow and --deny don't go together)"
+        return 2
+    fi
+    if command ssh -S $sock -O check yuppssh-ros >/dev/null 2>&1; then
+        print -r -- "yuppssh-ros: a link is already up; \`yuppssh-ros -k\` closes it"
+        _zc_yuppssh_ros_status
+        return 0
+    fi
+    (( ${+opts[-i]} )) && set -- -i ${opts[-i]} "$@"
+
+    local lbin rbin rarch
+    _zc_yuppssh_ros_bin ${$(uname -m)} || return 1
+    lbin=$REPLY
+    command ssh -fNM -S $sock -o ExitOnForwardFailure=yes \
+        -L 127.0.0.1:$port:127.0.0.1:$port "$@" $host || {
+        print -u2 -r -- "yuppssh-ros: ssh to $host failed (127.0.0.1:$port in use here? try -p)"
+        return 1
+    }
+    rarch=$(command ssh -S $sock $host uname -m 2>/dev/null)
+    if ! _zc_yuppssh_ros_bin "$rarch"; then
+        command ssh -S $sock -O exit yuppssh-ros 2>/dev/null
+        return 1
+    fi
+    rbin=$REPLY
+
+    # One config for both bridges: --allow/--deny on every kind of interface.
+    local cfg='{}' re kinds='publishers subscribers service_servers service_clients action_servers action_clients' k
+    re=${allow:-$deny}
+    if [[ -n $re ]]; then
+        # The bridge matches whole names; these match anywhere, like grep.
+        re=".*(?:$re).*"
+        local bs='\' q='"'
+        re=${re//$bs/$bs$bs}
+        re=${re//$q/$bs$q}
+        cfg="{ plugins: { ros2dds: { ${${allow:+allow}:-deny}: {"
+        for k in ${=kinds}; do cfg+=" $k: [\"$re\"],"; done
+        cfg="${cfg%,} } } } }"
+    fi
+
+    local rdir
+    rdir=$(command ssh -S $sock $host \
+        'd=$(mktemp -d /tmp/yuppssh-ros.XXXXXX) && cat >"$d/zenoh-bridge-ros2dds" && chmod 755 "$d/zenoh-bridge-ros2dds" && echo "$d"' <$rbin) &&
+        [[ $rdir == /tmp/yuppssh-ros.* ]] || {
+        print -u2 -r -- "yuppssh-ros: copying the bridge to $host failed"
+        command ssh -S $sock -O exit yuppssh-ros 2>/dev/null
+        return 1
+    }
+    # Run by sh on HOST: the bridge, until it or this ssh connection (sshd,
+    # the parent) ends; then its dir goes.
+    local run="d=${(qq)rdir}
+trap 'kill \$c 2>/dev/null; rm -rf \"\$d\"; exit' HUP INT TERM
+trap 'rm -rf \"\$d\"' EXIT
+cd \"\$d\" || exit 1
+printf '%s\\n' ${(qq)cfg} >cfg.json5
+ROS_DISTRO=\${ROS_DISTRO:-humble} ./zenoh-bridge-ros2dds -c cfg.json5 -d $rdom --ros-localhost-only \\
+    --no-multicast-scouting -l tcp/127.0.0.1:$port & c=\$!
+while kill -0 \$PPID 2>/dev/null && kill -0 \$c 2>/dev/null; do sleep 1; done
+kill \$c 2>/dev/null; wait \$c"
+    command ssh -S $sock $host "sh -c ${(qq)run}" </dev/null >$dir/yuppssh-ros-remote.log 2>&1 &!
+
+    local cfgfile=$dir/yuppssh-ros.json5
+    print -r -- $cfg >| $cfgfile
+    ROS_DISTRO=${ROS_DISTRO:-humble} command $lbin -c $cfgfile -d $ldom --ros-localhost-only \
+        --no-multicast-scouting -l tcp/127.0.0.1:$(( port + 1 )) -e tcp/127.0.0.1:$port \
+        -r 127.0.0.1:$(( port + 2 )) </dev/null >$dir/yuppssh-ros-local.log 2>&1 &!
+    print -r -- $! >| $pidfile
+    print -rl -- $host $rdom $ldom $port "${allow:+allow $allow}${deny:+deny $deny}" >| $info
+    zmodload zsh/zselect
+    zselect -t 100
+    if ! kill -0 $(<$pidfile) 2>/dev/null; then
+        print -u2 -r -- "yuppssh-ros: the bridge here failed: $(tail -3 $dir/yuppssh-ros-local.log)"
+        yuppssh-ros -k >/dev/null 2>&1
+        return 1
+    fi
+    print -r -- "yuppssh-ros: $host's ROS 2 (domain $rdom) is linked to domain $ldom here; \`yuppssh-ros -k\` closes it"
+    print -r -- "  here:   export ROS_DOMAIN_ID=$ldom ROS_LOCALHOST_ONLY=1   (then ros2 topic list)"
+    print -r -- "  docker: docker run --net=host --ipc=host -e ROS_DOMAIN_ID=$ldom -e ROS_LOCALHOST_ONLY=1 ..."
+    _zc_yuppssh_ros_buffer_hint $host
+}
+
+##? _zc_yuppssh_ros_bin ARCH - set $REPLY to zenoh-bridge-ros2dds for ARCH (uname -m), downloading it to ~/.cache/yuppssh-ros first
+function _zc_yuppssh_ros_bin() {
+    local v=${YUPPSSH_ROS_VERSION:-1.10.2} arch=$1
+    if [[ $arch != (x86_64|aarch64) ]]; then
+        print -u2 -r -- "yuppssh-ros: no bridge build for ${arch:-an unknown CPU} (x86_64 and aarch64 only)"
+        return 1
+    fi
+    local d=${XDG_CACHE_HOME:-$HOME/.cache}/yuppssh-ros/$v/$arch
+    REPLY=$d/zenoh-bridge-ros2dds
+    [[ -x $REPLY ]] && return 0
+    local zip=zenoh-plugin-ros2dds-$v-$arch-unknown-linux-gnu-standalone.zip
+    print -r -- "yuppssh-ros: downloading zenoh-bridge-ros2dds $v for $arch"
+    mkdir -p $d || return 1
+    if ! command curl -fsSL -o $d/$zip \
+            https://github.com/eclipse-zenoh/zenoh-plugin-ros2dds/releases/download/$v/$zip ||
+       ! command unzip -oq $d/$zip zenoh-bridge-ros2dds -d $d || [[ ! -x $REPLY ]]; then
+        rm -f $d/$zip
+        print -u2 -r -- "yuppssh-ros: downloading $zip failed"
+        return 1
+    fi
+    rm -f $d/$zip
+}
+
+##? _zc_yuppssh_ros_status - print the yuppssh-ros link and how many of the host's topics it bridges
+function _zc_yuppssh_ros_status() {
+    local dir=${XDG_RUNTIME_DIR:-/tmp} n=
+    local -a meta
+    { meta=(${(f)"$(<$dir/yuppssh-ros.info)"}) } 2>/dev/null
+    local pid
+    pid=$(_zc_yuppssh_pid $dir/yuppssh-ros.pid) || pid=
+    if (( ${+commands[curl]} )); then
+        n=$(command curl -s -m 2 "http://127.0.0.1:$(( ${meta[4]:-17447} + 2 ))/@/*/ros2/route/topic/**" |
+            command grep -o '"key"' | command wc -l)
+    fi
+    print -r -- "yuppssh-ros: ${meta[1]:-?} domain ${meta[2]:-?} <-> domain ${meta[3]:-?} here${meta[5]:+ (${meta[5]})}"
+    if [[ -n $pid ]]; then
+        print -r -- "  bridge here: pid $pid${n:+; $n topic routes}"
+    else
+        print -r -- "  bridge here: not running (yuppssh-ros -k, then start again)"
+    fi
+}
+
+##? _zc_yuppssh_ros_buffer_hint HOST - warn when this machine's UDP receive buffer is too small for large messages from the bridge
+function _zc_yuppssh_ros_buffer_hint() {
+    local def
+    { def=$(</proc/sys/net/core/rmem_default) } 2>/dev/null || return 0
+    (( def >= 4194304 )) && return 0
+    print -r -- "  large messages (images, point clouds) from $1 arrive slowly here: the UDP receive buffer is $(( def / 1024 )) KB. Either:"
+    print -r -- "    export FASTRTPS_DEFAULT_PROFILES_FILE=${(q)_zc_remote_ros}/fastdds-big-buffers.xml   (docker: -v it and -e it)"
+    print -r -- "    sudo sysctl -w net.core.rmem_max=8388608 net.core.rmem_default=8388608   (until reboot)"
 }
