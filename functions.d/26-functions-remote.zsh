@@ -1,10 +1,51 @@
-# Remote desktop helpers: GUI apps from other machines and containers, and a
-# VPN over ssh.
+# yuppssh-*: remote helpers over ssh. GUI apps from other machines and
+# containers, a VPN, a SOCKS tunnel with a browser, and sharing this
+# machine's internet with an offline host. `yuppssh --help` lists them;
+# `yuppssh NAME ARGS...` runs yuppssh-NAME.
 
 # This plugin's bin/, for zc-docker-ssh.
 typeset -g _zc_remote_bin=${${(%):-%x}:A:h:h}/bin
 
-##? ssh-gui [MODE] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...] - run a GUI COMMAND on HOST with its window here
+##? _zc_yuppssh_notes NAME - print NAME's ##? notes (from zhelp's index)
+function _zc_yuppssh_notes() {
+    (( ${+functions[_zc_help_index]} )) && _zc_help_index
+    if (( ${+_zc_help_notes[$1]} )); then
+        print -r -- "$_zc_help_notes[$1]"
+    else
+        print -r -- "$1: no notes"
+    fi
+}
+
+##? yuppssh [-h|--help] [COMMAND [ARGS...]] - list the yuppssh-* helpers with their options, or run yuppssh-COMMAND
+function yuppssh() {
+    emulate -L zsh
+    local -a names=(${(ok)functions[(I)yuppssh-*]})
+    if (( ! $# )) || [[ $1 == (-h|--help|help) ]]; then
+        (( ${+functions[_zc_help_index]} )) && _zc_help_index
+        local name
+        integer width=0
+        for name in $names; do
+            (( $#name - 8 > width )) && width=$(( $#name - 8 ))
+        done
+        print -r -- "usage: yuppssh COMMAND [ARGS...] runs yuppssh-COMMAND; yuppssh-COMMAND --help shows one"
+        print -r -- ""
+        for name in $names; do
+            printf '  %-*s  %s\n' $width ${name#yuppssh-} "${_zc_help_summary[$name]}"
+        done
+        for name in $names; do
+            print -r -- ""
+            _zc_yuppssh_notes $name
+        done
+        return 0
+    fi
+    if (( ! ${+functions[yuppssh-$1]} )); then
+        print -u2 -r -- "yuppssh: no command $1 (one of: ${(j:, :)${names#yuppssh-}}; see yuppssh --help)"
+        return 2
+    fi
+    yuppssh-$1 "${@[2,-1]}"
+}
+
+##? yuppssh-gui [MODE] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...] - run a GUI COMMAND on HOST with its window here
 ##? Modes:
 ##?   --auto       (default) waypipe if this is a Wayland session and both ends
 ##?                have it, else xpra if both ends have it, else --proxy
@@ -23,10 +64,11 @@ typeset -g _zc_remote_bin=${${(%):-%x}:A:h:h}/bin
 ##? --clip       share the clipboard (xpra, x11docker); waypipe and ssh -X
 ##?              always share it
 ##? TOOL_ARGS go to the tool: waypipe, xpra, x11docker, or ssh for --proxy
-##? (e.g. `ssh-gui --proxy host xclock -- -Y -i key`).
-function ssh-gui() {
+##? (e.g. `yuppssh-gui --proxy host xclock -- -Y -i key`).
+function yuppssh-gui() {
     emulate -L zsh
-    local usage='usage: ssh-gui [--auto|--waypipe|--xpra|--xpra-keep|--xpra-kill|--docker|--proxy] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...]'
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local usage='usage: yuppssh-gui [--auto|--waypipe|--xpra|--xpra-keep|--xpra-kill|--docker|--proxy] [--display N] [--net] [--clip] [user@]HOST [COMMAND [ARGS...]] [-- TOOL_ARGS...]'
     local mode=auto display=
     integer net=0 clip=0
     while (( $# )); do
@@ -66,12 +108,12 @@ function ssh-gui() {
     local need
     if [[ $mode == auto ]]; then
         if (( ! ${+commands[ssh]} )); then
-            print -u2 "ssh-gui: ssh not found"
+            print -u2 "yuppssh-gui: ssh not found"
             return 127
         fi
         local -a there
         there=(${(f)"$(command ssh $host 'for t in waypipe xpra; do command -v $t >/dev/null 2>&1 && echo $t; done; true')"}) || {
-            print -u2 "ssh-gui: cannot reach $host"
+            print -u2 "yuppssh-gui: cannot reach $host"
             return 1
         }
         if [[ -n $WAYLAND_DISPLAY ]] && (( ${+commands[waypipe]} && ${there[(I)waypipe]} )); then
@@ -81,11 +123,11 @@ function ssh-gui() {
         else
             mode=proxy
         fi
-        print -u2 "ssh-gui: using $mode"
+        print -u2 "yuppssh-gui: using $mode"
     fi
     if [[ $mode == docker ]]; then
         if (( ! ${+commands[docker]} )); then
-            print -u2 "ssh-gui: docker not found"
+            print -u2 "yuppssh-gui: docker not found"
             return 127
         fi
         # A running container gets xpra over docker exec; anything else is
@@ -94,7 +136,7 @@ function ssh-gui() {
                     -f '{{.State.Running}}' -- $host 2>/dev/null) == true ]]; then
             mode=docker-exec
             if (( ! $#cmd )); then
-                print -u2 "ssh-gui: $host is a running container; give a COMMAND"
+                print -u2 "yuppssh-gui: $host is a running container; give a COMMAND"
                 return 2
             fi
         else
@@ -107,7 +149,7 @@ function ssh-gui() {
         *) need=xpra ;;
     esac
     if (( ! ${+commands[$need]} )); then
-        print -u2 "ssh-gui: $need not found"
+        print -u2 "yuppssh-gui: $need not found"
         return 127
     fi
 
@@ -115,13 +157,13 @@ function ssh-gui() {
     case $mode in
         waypipe)
             if [[ -z $WAYLAND_DISPLAY ]]; then
-                print -u2 "ssh-gui: waypipe needs a local Wayland session (WAYLAND_DISPLAY)"
+                print -u2 "yuppssh-gui: waypipe needs a local Wayland session (WAYLAND_DISPLAY)"
                 return 1
             fi
             command waypipe "${tool[@]}" ssh $host $qcmd ;;
         proxy)
             if [[ -z $DISPLAY ]]; then
-                print -u2 "ssh-gui: ssh -X needs a local X display (DISPLAY); on Wayland start Xwayland"
+                print -u2 "yuppssh-gui: ssh -X needs a local X display (DISPLAY); on Wayland start Xwayland"
                 return 1
             fi
             command ssh -X "${tool[@]}" $host $qcmd ;;
@@ -149,23 +191,24 @@ function ssh-gui() {
     esac
 }
 
-##? _zc_ssh_vpn_pid FILE - print the pid in FILE if that process is alive
-function _zc_ssh_vpn_pid() {
+##? _zc_yuppssh_pid FILE - print the pid in FILE if that process is alive
+function _zc_yuppssh_pid() {
     local p
     { p=$(<$1) } 2>/dev/null
     [[ $p == <1-> ]] && kill -0 $p 2>/dev/null && print -r -- $p
 }
 
-##? ssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] - route SUBNETs (default 0/0: everything) through HOST with sshuttle, in the background
+##? yuppssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] - route SUBNETs (default 0/0: everything) through HOST with sshuttle, in the background
 ##? --dns  send DNS queries through HOST too
-##? TOOL_ARGS go to sshuttle, e.g. `ssh-vpn box 10.0.0.0/8 -- -x 10.0.0.1`.
+##? TOOL_ARGS go to sshuttle, e.g. `yuppssh-vpn box 10.0.0.0/8 -- -x 10.0.0.1`.
 ##? sshuttle asks for sudo to set up the firewall; HOST needs only python.
-##? A tunnel already up via HOST is left as is. `ssh-vpn -k [HOST]` stops the
+##? A tunnel already up via HOST is left as is. `yuppssh-vpn -k [HOST]` stops the
 ##? one via HOST, or all of them.
-function ssh-vpn() {
+function yuppssh-vpn() {
     emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     setopt extended_glob
-    local usage='usage: ssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] | ssh-vpn -k [HOST]'
+    local usage='usage: yuppssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] | yuppssh-vpn -k [HOST]'
     local -a dns
     integer kill=0
     while (( $# )); do
@@ -180,19 +223,19 @@ function ssh-vpn() {
     done
     local dir=${XDG_RUNTIME_DIR:-/tmp} host=$1 pid pidfile
     if (( kill )); then
-        local -a files=($dir/ssh-vpn-*.pid(N))
-        [[ -n $host ]] && files=($dir/ssh-vpn-${host//[^A-Za-z0-9._@-]/_}.pid(N))
+        local -a files=($dir/yuppssh-vpn-*.pid(N))
+        [[ -n $host ]] && files=($dir/yuppssh-vpn-${host//[^A-Za-z0-9._@-]/_}.pid(N))
         integer stopped=0
         for pidfile in $files; do
-            pid=$(_zc_ssh_vpn_pid $pidfile) || continue
+            pid=$(_zc_yuppssh_pid $pidfile) || continue
             kill $pid || continue
             (( ++stopped ))
-            print -r -- "ssh-vpn: stopped ${${pidfile:t:r}#ssh-vpn-} (pid $pid)"
+            print -r -- "yuppssh-vpn: stopped ${${pidfile:t:r}#yuppssh-vpn-} (pid $pid)"
         done
         zmodload -F zsh/files b:zf_rm
         (( $#files )) && zf_rm -f -- $files
         if (( ! stopped )); then
-            print -u2 -r -- "ssh-vpn: no tunnel${host:+ via $host}"
+            print -u2 -r -- "yuppssh-vpn: no tunnel${host:+ via $host}"
             return 1
         fi
         return 0
@@ -207,17 +250,187 @@ function ssh-vpn() {
     local -a subnets=("${@[1,sep-1]}") tool=("${@[sep+1,-1]}")
     (( $#subnets )) || subnets=(0/0)
     if (( ! ${+commands[sshuttle]} )); then
-        print -u2 "ssh-vpn: sshuttle not found"
+        print -u2 "yuppssh-vpn: sshuttle not found"
         return 127
     fi
-    pidfile=$dir/ssh-vpn-${host//[^A-Za-z0-9._@-]/_}.pid
-    if pid=$(_zc_ssh_vpn_pid $pidfile); then
-        print -r -- "ssh-vpn: already up via $host (pid $pid)"
+    pidfile=$dir/yuppssh-vpn-${host//[^A-Za-z0-9._@-]/_}.pid
+    if pid=$(_zc_yuppssh_pid $pidfile); then
+        print -r -- "yuppssh-vpn: already up via $host (pid $pid)"
         return 0
     fi
     command sshuttle --daemon --pidfile=$pidfile $dns -r $host "${tool[@]}" $subnets || {
-        print -u2 -r -- "ssh-vpn: sshuttle via $host failed"
+        print -u2 -r -- "yuppssh-vpn: sshuttle via $host failed"
         return 1
     }
-    print -r -- "ssh-vpn: routing ${(j:, :)subnets} via $host; \`ssh-vpn -k $host\` stops it"
+    print -r -- "yuppssh-vpn: routing ${(j:, :)subnets} via $host; \`yuppssh-vpn -k $host\` stops it"
+}
+
+##? yuppssh-browser [-n | [-d DIR] [-b BROWSER]] [-p PORT] [user@]HOST [SSH_ARGS...] - browse through HOST: SOCKS tunnel (ssh -D) plus a browser window that uses it; closing the browser closes the tunnel
+##? -n  tunnel only, no browser: prints the proxy URL; it stays up until -k
+##? -p  local SOCKS port (default 1080)
+##? -d  browser profile dir (default /tmp/chromium-ssh-proxy-PORT)
+##? -b  browser (default $YUPPSSH_BROWSER, else chromium, google-chrome-stable, google-chrome, brave-browser, chromium-browser)
+##? SSH_ARGS go to ssh before HOST, e.g. `yuppssh-browser root@10.0.0.5 -i ~/.ssh/key -J jump`.
+##? A tunnel already on PORT is reused and left open. `yuppssh-browser -k [-p PORT]` closes it.
+function yuppssh-browser() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-browser [-n | [-d DIR] [-b BROWSER]] [-p PORT] [-k] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts p: d: b: k n 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+
+    local port=${opts[-p]:-1080}
+    if [[ $port != <1-65535> ]] || { (( ${+opts[-n]} )) && (( ${+opts[-d]} || ${+opts[-b]} )) }; then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    # Control socket: lets later calls find, reuse and close the tunnel.
+    local sock=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-browser-$port.sock
+    local kill_cmd="yuppssh-browser -k${${port:#1080}:+ -p $port}"
+
+    if (( ${+opts[-k]} )); then
+        if ! command ssh -S $sock -O check yuppssh-browser >/dev/null 2>&1; then
+            print -u2 "yuppssh-browser: no tunnel on port $port"
+            return 1
+        fi
+        command ssh -S $sock -O exit yuppssh-browser
+        return
+    fi
+
+    if (( ! $# )); then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local host=$1
+    shift
+
+    local browser b
+    if (( ! ${+opts[-n]} )); then
+        browser=${opts[-b]:-$YUPPSSH_BROWSER}
+        if [[ -z $browser ]]; then
+            # chromium-browser last: on Ubuntu it is a stub for the snap.
+            for b in chromium google-chrome-stable google-chrome brave-browser chromium-browser; do
+                (( ${+commands[$b]} )) && { browser=$b; break }
+            done
+        fi
+        if [[ -z $browser ]] || (( ! ${+commands[$browser]} )); then
+            print -u2 "yuppssh-browser: no browser found${browser:+: $browser} (set -b or YUPPSSH_BROWSER; -n for the tunnel only)"
+            return 127
+        fi
+    fi
+
+    integer owner=0
+    if command ssh -S $sock -O check yuppssh-browser >/dev/null 2>&1; then
+        print "yuppssh-browser: reusing the tunnel on 127.0.0.1:$port"
+    else
+        command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
+            -D 127.0.0.1:$port "$@" $host || {
+            print -u2 "yuppssh-browser: tunnel to $host failed"
+            return 1
+        }
+        owner=1
+        if (( ${+opts[-n]} )); then
+            print "yuppssh-browser: SOCKS on 127.0.0.1:$port via $host"
+        else
+            print "yuppssh-browser: SOCKS on 127.0.0.1:$port via $host; close the browser to close it"
+        fi
+    fi
+
+    if (( ${+opts[-n]} )); then
+        print -r -- "proxy: socks5h://127.0.0.1:$port"
+        print -r -- "close: $kill_cmd"
+        return 0
+    fi
+
+    local dir=${opts[-d]:-/tmp/chromium-ssh-proxy-$port}
+    {
+        command $browser --user-data-dir=$dir \
+            --proxy-server=socks5://127.0.0.1:$port \
+            --no-first-run --new-window
+        (( owner )) && command ssh -S $sock -O exit yuppssh-browser
+    } </dev/null >/dev/null 2>&1 &!
+}
+
+##? yuppssh-share [-p PORT] [user@]HOST [SSH_ARGS...] - give HOST (no internet of its own) this machine's internet: a gost HTTP and SOCKS5 proxy here, reached from HOST's 127.0.0.1:PORT over ssh -R
+##? -p  port, here and on HOST (default 3128)
+##? Prints the proxy variables to export on HOST (apt, pip, curl and git read
+##? them; for sudo apt use `sudo -E` or -o Acquire::http::Proxy=URL).
+##? SSH_ARGS go to ssh before HOST. A share already on PORT is left as is.
+##? `yuppssh-share -k [-p PORT]` stops it. Needs gost here; HOST needs only sshd.
+function yuppssh-share() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-share [-p PORT] [-k] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts p: k 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+    local port=${opts[-p]:-3128}
+    if [[ $port != <1-65535> ]]; then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local dir=${XDG_RUNTIME_DIR:-/tmp}
+    local sock=$dir/yuppssh-share-$port.sock pidfile=$dir/yuppssh-share-$port.pid pid
+    local kill_cmd="yuppssh-share -k${${port:#3128}:+ -p $port}"
+
+    if (( ${+opts[-k]} )); then
+        integer stopped=0
+        if command ssh -S $sock -O check yuppssh-share >/dev/null 2>&1; then
+            command ssh -S $sock -O exit yuppssh-share 2>/dev/null && stopped=1
+        fi
+        if pid=$(_zc_yuppssh_pid $pidfile); then
+            kill $pid && stopped=1
+        fi
+        zmodload -F zsh/files b:zf_rm
+        zf_rm -f -- $pidfile
+        if (( ! stopped )); then
+            print -u2 "yuppssh-share: nothing shared on port $port"
+            return 1
+        fi
+        print -r -- "yuppssh-share: stopped the share on port $port"
+        return 0
+    fi
+
+    if (( ! $# )); then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local host=$1
+    shift
+    if (( ! ${+commands[gost]} )); then
+        print -u2 "yuppssh-share: gost not found (https://github.com/go-gost/gost)"
+        return 127
+    fi
+    if command ssh -S $sock -O check yuppssh-share >/dev/null 2>&1; then
+        print -r -- "yuppssh-share: already sharing on port $port; \`$kill_cmd\` stops it"
+        return 0
+    fi
+
+    if ! pid=$(_zc_yuppssh_pid $pidfile); then
+        # auto: one listener for HTTP and SOCKS. Loopback only; HOST reaches it
+        # through the ssh forward.
+        command gost -L auto://127.0.0.1:$port </dev/null >/dev/null 2>&1 &!
+        pid=$!
+        print -r -- $pid >| $pidfile
+        zmodload zsh/zselect
+        zselect -t 30
+        if ! kill -0 $pid 2>/dev/null; then
+            zmodload -F zsh/files b:zf_rm
+            zf_rm -f -- $pidfile
+            print -u2 "yuppssh-share: gost failed to listen on 127.0.0.1:$port (port in use?)"
+            return 1
+        fi
+    fi
+    command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
+        -R 127.0.0.1:$port:127.0.0.1:$port "$@" $host || {
+        kill $pid 2>/dev/null
+        zmodload -F zsh/files b:zf_rm
+        zf_rm -f -- $pidfile
+        print -u2 "yuppssh-share: forward to $host failed"
+        return 1
+    }
+    local url=http://127.0.0.1:$port
+    print -r -- "yuppssh-share: $host reaches the internet through this machine on its 127.0.0.1:$port"
+    print -r -- "on $host:"
+    print -r -- "  export http_proxy=$url https_proxy=$url HTTP_PROXY=$url HTTPS_PROXY=$url all_proxy=socks5h://127.0.0.1:$port"
+    print -r -- "stop: $kill_cmd"
 }

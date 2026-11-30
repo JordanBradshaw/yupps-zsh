@@ -10,11 +10,16 @@ typeset -g REPO_DIR=${0:A:h:h}
 typeset -g CONF=$REPO_DIR/functions.d/26-functions-remote.zsh
 source $REPO_DIR/tests/lib.zsh
 
-# load_conf [TOOL...]: stub TOOLs (default: all of them) and source the file.
+# load_conf [--no-stubs | TOOL...]: stub TOOLs (default: all of them) and
+# source the file, with the help functions yuppssh --help reads.
 load_conf() {
   path=($STUB_BIN)
   local t
-  (( $# )) || set -- ssh waypipe xpra x11docker docker sshuttle
+  if [[ $1 == --no-stubs ]]; then
+    set --
+  elif (( ! $# )); then
+    set -- ssh waypipe xpra x11docker docker sshuttle
+  fi
   for t in "$@"; do
     stub_cmd $t "printf '%s\n' $t \"\$@\""
   done
@@ -22,6 +27,7 @@ load_conf() {
   export XDG_RUNTIME_DIR=$SANDBOX
   rehash
   source $CONF
+  source $REPO_DIR/functions.d/27-functions-help.zsh
 }
 
 # joined OUTPUT: lines of OUTPUT joined with "|".
@@ -30,21 +36,21 @@ joined() { print -r -- ${(j:|:)${(f)1}} }
 test_gui_waypipe_runs_command_through_ssh() {
   load_conf
   WAYLAND_DISPLAY=wayland-0
-  local out=$(ssh-gui --waypipe me@box firefox --new-window 'a b')
+  local out=$(yuppssh-gui --waypipe me@box firefox --new-window 'a b')
   assert_eq "$(joined $out)" "waypipe|ssh|me@box|firefox|--new-window|'a b'"
 }
 
 test_gui_waypipe_tool_args_go_to_waypipe() {
   load_conf
   WAYLAND_DISPLAY=wayland-0
-  local out=$(ssh-gui --waypipe box gedit -- --compress=zstd -d)
+  local out=$(yuppssh-gui --waypipe box gedit -- --compress=zstd -d)
   assert_eq "$(joined $out)" "waypipe|--compress=zstd|-d|ssh|box|gedit"
 }
 
 test_gui_waypipe_needs_local_wayland() {
   load_conf
   local err
-  err=$(ssh-gui --waypipe box gedit 2>&1 >/dev/null)
+  err=$(yuppssh-gui --waypipe box gedit 2>&1 >/dev/null)
   assert_eq $? 1 status
   [[ $err == *Wayland* ]] || fail "no error: [$err]"
 }
@@ -52,73 +58,73 @@ test_gui_waypipe_needs_local_wayland() {
 test_gui_proxy_uses_ssh_x11_forwarding() {
   load_conf
   DISPLAY=:0
-  local out=$(ssh-gui --proxy box xclock -- -Y -i key)
+  local out=$(yuppssh-gui --proxy box xclock -- -Y -i key)
   assert_eq "$(joined $out)" "ssh|-X|-Y|-i|key|box|xclock"
 }
 
 test_gui_proxy_needs_local_display() {
   load_conf
   local err
-  err=$(ssh-gui --proxy box xclock 2>&1 >/dev/null)
+  err=$(yuppssh-gui --proxy box xclock 2>&1 >/dev/null)
   assert_eq $? 1 status
   [[ $err == *DISPLAY* ]] || fail "no error: [$err]"
 }
 
 test_gui_xpra_ends_with_the_command() {
   load_conf
-  local out=$(ssh-gui --xpra me@box gimp 'my file.png' -- --speaker=off)
+  local out=$(yuppssh-gui --xpra me@box gimp 'my file.png' -- --speaker=off)
   assert_eq "$(joined $out)" \
     "xpra|start|ssh://me@box/|--start-child=gimp 'my file.png'|--exit-with-children=yes|--clipboard=no|--speaker=off"
 }
 
 test_gui_xpra_display_and_clipboard() {
   load_conf
-  local out=$(ssh-gui --xpra --display :100 --clip box gimp)
+  local out=$(yuppssh-gui --xpra --display :100 --clip box gimp)
   assert_eq "$(joined $out)" \
     "xpra|start|ssh://box/100|--start-child=gimp|--exit-with-children=yes|--clipboard=yes"
-  out=$(ssh-gui --display=7 --xpra box gimp)
+  out=$(yuppssh-gui --display=7 --xpra box gimp)
   [[ $out == *ssh://box/7* ]] || fail "--display=7: $out"
 }
 
 test_gui_xpra_keep_leaves_session_running() {
   load_conf
-  local out=$(ssh-gui --xpra-keep --display 100 box gimp)
+  local out=$(yuppssh-gui --xpra-keep --display 100 box gimp)
   assert_eq "$(joined $out)" "xpra|start|ssh://box/100|--start=gimp|--clipboard=no"
 }
 
 test_gui_xpra_keep_without_command_attaches() {
   load_conf
-  local out=$(ssh-gui --xpra-keep --display 100 --clip box)
+  local out=$(yuppssh-gui --xpra-keep --display 100 --clip box)
   assert_eq "$(joined $out)" "xpra|attach|ssh://box/100|--clipboard=yes"
 }
 
 test_gui_xpra_kill_stops_session() {
   load_conf
-  local out=$(ssh-gui --xpra-kill --display 100 box)
+  local out=$(yuppssh-gui --xpra-kill --display 100 box)
   assert_eq "$(joined $out)" "xpra|stop|ssh://box/100"
 }
 
 test_gui_xpra_kill_takes_no_command() {
   load_conf
-  ssh-gui --xpra-kill box gimp >/dev/null 2>&1
+  yuppssh-gui --xpra-kill box gimp >/dev/null 2>&1
   assert_eq $? 2
 }
 
 test_gui_usage_errors() {
   load_conf
   local out
-  out=$(ssh-gui 2>&1); assert_eq $? 2 "no host"
-  [[ $out == *'usage: ssh-gui'* ]] || fail "no usage: [$out]"
-  ssh-gui --xpra box >/dev/null 2>&1; assert_eq $? 2 "no command"
-  ssh-gui --bogus box gimp >/dev/null 2>&1; assert_eq $? 2 "unknown option"
-  ssh-gui --display x --xpra box gimp >/dev/null 2>&1; assert_eq $? 2 "bad display"
-  ssh-gui --display >/dev/null 2>&1; assert_eq $? 2 "display without value"
+  out=$(yuppssh-gui 2>&1); assert_eq $? 2 "no host"
+  [[ $out == *'usage: yuppssh-gui'* ]] || fail "no usage: [$out]"
+  yuppssh-gui --xpra box >/dev/null 2>&1; assert_eq $? 2 "no command"
+  yuppssh-gui --bogus box gimp >/dev/null 2>&1; assert_eq $? 2 "unknown option"
+  yuppssh-gui --display x --xpra box gimp >/dev/null 2>&1; assert_eq $? 2 "bad display"
+  yuppssh-gui --display >/dev/null 2>&1; assert_eq $? 2 "display without value"
 }
 
 test_gui_missing_tool() {
   load_conf ssh
   local err
-  err=$(ssh-gui --xpra box gimp 2>&1 >/dev/null)
+  err=$(yuppssh-gui --xpra box gimp 2>&1 >/dev/null)
   assert_eq $? 127 status
   [[ $err == *xpra* ]] || fail "no error: [$err]"
 }
@@ -136,7 +142,7 @@ stub_docker() {
 test_gui_docker_running_container_uses_xpra_over_docker_exec() {
   load_conf
   stub_docker true
-  local out=$(ssh-gui --docker --display 5 web gimp -- --speaker=off)
+  local out=$(yuppssh-gui --docker --display 5 web gimp -- --speaker=off)
   assert_eq "$(joined $out)" \
     "xpra|start|ssh://web/5|--ssh=$REPO_DIR/bin/zc-docker-ssh|--start-child=gimp|--exit-with-children=yes|--clipboard=no|--speaker=off"
   assert_eq "$(<$SANDBOX/docker.log)" "inspect --type container -f {{.State.Running}} -- web"
@@ -145,35 +151,35 @@ test_gui_docker_running_container_uses_xpra_over_docker_exec() {
 test_gui_docker_image_uses_x11docker() {
   load_conf
   stub_docker ''
-  local out=$(ssh-gui --docker x11docker/xfce xfce4-terminal --title 'a b')
+  local out=$(yuppssh-gui --docker x11docker/xfce xfce4-terminal --title 'a b')
   assert_eq "$(joined $out)" "x11docker|--|x11docker/xfce|xfce4-terminal|--title|a b"
 }
 
 test_gui_docker_stopped_container_counts_as_image() {
   load_conf
   stub_docker false
-  local out=$(ssh-gui --docker web gimp)
+  local out=$(yuppssh-gui --docker web gimp)
   assert_eq "${${(f)out}[1]}" x11docker
 }
 
 test_gui_docker_image_options() {
   load_conf
   stub_docker ''
-  local out=$(ssh-gui --docker --display 7 --net --clip img app -- --gpu)
+  local out=$(yuppssh-gui --docker --display 7 --net --clip img app -- --gpu)
   assert_eq "$(joined $out)" "x11docker|--display=7|--network|--clipboard|--gpu|--|img|app"
 }
 
 test_gui_docker_image_without_command() {
   load_conf
   stub_docker ''
-  local out=$(ssh-gui --docker img)
+  local out=$(yuppssh-gui --docker img)
   assert_eq "$(joined $out)" "x11docker|--|img"
 }
 
 test_gui_docker_needs_docker() {
   load_conf xpra x11docker
   local err
-  err=$(ssh-gui --docker web gimp 2>&1 >/dev/null)
+  err=$(yuppssh-gui --docker web gimp 2>&1 >/dev/null)
   assert_eq $? 127 status
   [[ $err == *docker* ]] || fail "no error: [$err]"
 }
@@ -181,7 +187,7 @@ test_gui_docker_needs_docker() {
 test_gui_docker_running_container_needs_command() {
   load_conf
   stub_docker true
-  ssh-gui --docker web >/dev/null 2>&1
+  yuppssh-gui --docker web >/dev/null 2>&1
   assert_eq $? 2
 }
 
@@ -200,7 +206,7 @@ test_gui_auto_prefers_waypipe_on_wayland() {
   stub_probe waypipe xpra
   WAYLAND_DISPLAY=wayland-0
   local out err
-  out=$(ssh-gui box gedit 2>$SANDBOX/err)
+  out=$(yuppssh-gui box gedit 2>$SANDBOX/err)
   assert_eq "$(joined $out)" "waypipe|ssh|box|gedit"
   [[ $(<$SANDBOX/err) == *'using waypipe'* ]] || fail "no notice: $(<$SANDBOX/err)"
 }
@@ -209,7 +215,7 @@ test_gui_auto_uses_xpra_without_wayland() {
   load_conf
   stub_probe waypipe xpra
   DISPLAY=:0
-  local out=$(ssh-gui --auto box gedit 2>/dev/null)
+  local out=$(yuppssh-gui --auto box gedit 2>/dev/null)
   assert_eq "${${(f)out}[1,2]}" "xpra start"
 }
 
@@ -217,7 +223,7 @@ test_gui_auto_skips_tools_missing_here() {
   load_conf ssh xpra
   stub_probe waypipe xpra
   WAYLAND_DISPLAY=wayland-0
-  local out=$(ssh-gui box gedit 2>/dev/null)
+  local out=$(yuppssh-gui box gedit 2>/dev/null)
   assert_eq "${${(f)out}[1]}" xpra
 }
 
@@ -225,7 +231,7 @@ test_gui_auto_skips_tools_missing_there() {
   load_conf
   stub_probe xpra
   WAYLAND_DISPLAY=wayland-0
-  local out=$(ssh-gui box gedit 2>/dev/null)
+  local out=$(yuppssh-gui box gedit 2>/dev/null)
   assert_eq "${${(f)out}[1]}" xpra
 }
 
@@ -233,7 +239,7 @@ test_gui_auto_falls_back_to_ssh_x() {
   load_conf
   stub_probe
   DISPLAY=:0
-  local out=$(ssh-gui box xclock -- -Y 2>/dev/null)
+  local out=$(yuppssh-gui box xclock -- -Y 2>/dev/null)
   assert_eq "$(joined $out)" "ssh|-X|-Y|box|xclock"
 }
 
@@ -243,13 +249,13 @@ test_gui_auto_unreachable_host() {
   : >| $SANDBOX/down
   WAYLAND_DISPLAY=wayland-0
   local out err
-  out=$(ssh-gui box gedit 2>$SANDBOX/err)
+  out=$(yuppssh-gui box gedit 2>$SANDBOX/err)
   assert_eq $? 1 status
   assert_eq "$out" "" "ran a tool"
   [[ $(<$SANDBOX/err) == *box* ]] || fail "no error: $(<$SANDBOX/err)"
 }
 
-# ssh-vpn: sshuttle's stub logs its arguments and, like the real one with
+# yuppssh-vpn: sshuttle's stub logs its arguments and, like the real one with
 # --daemon, writes the pidfile: the pid of a sleep that stands for it.
 stub_sshuttle() {
   stub_cmd sshuttle 'printf "%s\n" sshuttle "$@" > '$SANDBOX'/sshuttle.log
@@ -262,28 +268,28 @@ echo $! > "$pf"'
 test_vpn_routes_everything_through_host() {
   load_conf
   stub_sshuttle
-  ssh-vpn me@box >/dev/null || fail "failed"
+  yuppssh-vpn me@box >/dev/null || fail "failed"
   assert_eq "$(joined "$(<$SANDBOX/sshuttle.log)")" \
-    "sshuttle|--daemon|--pidfile=$SANDBOX/ssh-vpn-me@box.pid|-r|me@box|0/0"
-  [[ -s $SANDBOX/ssh-vpn-me@box.pid ]] || fail "no pidfile"
-  ssh-vpn -k me@box >/dev/null
+    "sshuttle|--daemon|--pidfile=$SANDBOX/yuppssh-vpn-me@box.pid|-r|me@box|0/0"
+  [[ -s $SANDBOX/yuppssh-vpn-me@box.pid ]] || fail "no pidfile"
+  yuppssh-vpn -k me@box >/dev/null
 }
 
 test_vpn_subnets_dns_and_tool_args() {
   load_conf
   stub_sshuttle
-  ssh-vpn --dns box 10.0.0.0/8 192.168.1.0/24 -- -x 10.0.0.1 -v >/dev/null || fail "failed"
+  yuppssh-vpn --dns box 10.0.0.0/8 192.168.1.0/24 -- -x 10.0.0.1 -v >/dev/null || fail "failed"
   assert_eq "$(joined "$(<$SANDBOX/sshuttle.log)")" \
-    "sshuttle|--daemon|--pidfile=$SANDBOX/ssh-vpn-box.pid|--dns|-r|box|-x|10.0.0.1|-v|10.0.0.0/8|192.168.1.0/24"
-  ssh-vpn -k box >/dev/null
+    "sshuttle|--daemon|--pidfile=$SANDBOX/yuppssh-vpn-box.pid|--dns|-r|box|-x|10.0.0.1|-v|10.0.0.0/8|192.168.1.0/24"
+  yuppssh-vpn -k box >/dev/null
 }
 
 test_vpn_reuses_running_tunnel() {
   load_conf
   /bin/sleep 30 &
   local pid=$!
-  print $pid >| $SANDBOX/ssh-vpn-box.pid
-  local out=$(ssh-vpn box)
+  print $pid >| $SANDBOX/yuppssh-vpn-box.pid
+  local out=$(yuppssh-vpn box)
   assert_eq $? 0 status
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "started a second sshuttle"
   [[ $out == *$pid* ]] || fail "no notice: [$out]"
@@ -293,21 +299,21 @@ test_vpn_reuses_running_tunnel() {
 test_vpn_stale_pidfile_starts_again() {
   load_conf
   stub_sshuttle
-  print 999999999 >| $SANDBOX/ssh-vpn-box.pid
-  ssh-vpn box >/dev/null || fail "failed"
+  print 999999999 >| $SANDBOX/yuppssh-vpn-box.pid
+  yuppssh-vpn box >/dev/null || fail "failed"
   [[ -e $SANDBOX/sshuttle.log ]] || fail "sshuttle not run"
-  ssh-vpn -k box >/dev/null
+  yuppssh-vpn -k box >/dev/null
 }
 
 test_vpn_kill_stops_tunnel() {
   load_conf
   /bin/sleep 30 &
   local pid=$!
-  print $pid >| $SANDBOX/ssh-vpn-box.pid
-  ssh-vpn -k box >/dev/null || fail "failed"
+  print $pid >| $SANDBOX/yuppssh-vpn-box.pid
+  yuppssh-vpn -k box >/dev/null || fail "failed"
   wait $pid 2>/dev/null
   kill -0 $pid 2>/dev/null && fail "still running"
-  [[ ! -e $SANDBOX/ssh-vpn-box.pid ]] || fail "pidfile left"
+  [[ ! -e $SANDBOX/yuppssh-vpn-box.pid ]] || fail "pidfile left"
 }
 
 test_vpn_kill_without_host_stops_all() {
@@ -316,9 +322,9 @@ test_vpn_kill_without_host_stops_all() {
   local a=$!
   /bin/sleep 30 &
   local b=$!
-  print $a >| $SANDBOX/ssh-vpn-one.pid
-  print $b >| $SANDBOX/ssh-vpn-two.pid
-  ssh-vpn -k >/dev/null || fail "failed"
+  print $a >| $SANDBOX/yuppssh-vpn-one.pid
+  print $b >| $SANDBOX/yuppssh-vpn-two.pid
+  yuppssh-vpn -k >/dev/null || fail "failed"
   wait $a $b 2>/dev/null
   kill -0 $a 2>/dev/null && fail "one still running"
   kill -0 $b 2>/dev/null && fail "two still running"
@@ -327,8 +333,8 @@ test_vpn_kill_without_host_stops_all() {
 
 test_vpn_kill_without_tunnel() {
   load_conf
-  ssh-vpn -k box 2>/dev/null; assert_eq $? 1 "named host"
-  ssh-vpn -k 2>/dev/null; assert_eq $? 1 "all"
+  yuppssh-vpn -k box 2>/dev/null; assert_eq $? 1 "named host"
+  yuppssh-vpn -k 2>/dev/null; assert_eq $? 1 "all"
 }
 
 test_vpn_failed_tunnel() {
@@ -336,21 +342,293 @@ test_vpn_failed_tunnel() {
   stub_sshuttle
   : >| $SANDBOX/sshuttle-fails
   local err
-  err=$(ssh-vpn box 2>&1 >/dev/null)
+  err=$(yuppssh-vpn box 2>&1 >/dev/null)
   assert_eq $? 1 status
   [[ $err == *box* ]] || fail "no error: [$err]"
 }
 
 test_vpn_usage_errors() {
   load_conf
-  ssh-vpn 2>/dev/null; assert_eq $? 2 "no host"
-  ssh-vpn --bogus box 2>/dev/null; assert_eq $? 2 "unknown option"
+  yuppssh-vpn 2>/dev/null; assert_eq $? 2 "no host"
+  yuppssh-vpn --bogus box 2>/dev/null; assert_eq $? 2 "unknown option"
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
 }
 
 test_vpn_needs_sshuttle() {
   load_conf ssh
-  ssh-vpn box 2>/dev/null; assert_eq $? 127
+  yuppssh-vpn box 2>/dev/null; assert_eq $? 127
+}
+
+# yuppssh-browser: stub ssh logs its arguments; `-O check` succeeds only when
+# $SANDBOX/up exists (a tunnel already running). Browsers log theirs.
+stub_ssh_browser() {
+  stub_cmd ssh 'echo "$*" >> '$SANDBOX'/ssh.log
+case " $* " in
+  *" -O check "*) [ -e '$SANDBOX'/up ] ;;
+  *" -fN "*) [ ! -e '$SANDBOX'/ssh-fails ] ;;
+esac'
+  local b
+  for b in "$@"; do
+    stub_cmd $b "echo \"$b \$*\" >> $SANDBOX/browser.log"
+  done
+  export XDG_RUNTIME_DIR=$SANDBOX
+}
+
+# wait_line FILE PATTERN: wait up to 2s for a line of FILE matching PATTERN.
+wait_line() {
+  zmodload zsh/zselect
+  integer i
+  for (( i = 0; i < 100; i++ )); do
+    [[ -r $1 && -n ${(M)${(f)"$(<$1)"}:#$~2} ]] && return 0
+    zselect -t 2
+  done
+  return 1
+}
+
+test_ssh_browser_tunnel_then_browser_then_close() {
+  stub_ssh_browser google-chrome-stable
+  load_conf --no-stubs
+  yuppssh-browser root@10.0.0.5 -i key >/dev/null || fail "failed"
+  local sock=$SANDBOX/yuppssh-browser-1080.sock
+  assert_eq "${${(f)"$(<$SANDBOX/ssh.log)"}[2]}" \
+    "-fN -M -S $sock -o ExitOnForwardFailure=yes -D 127.0.0.1:1080 -i key root@10.0.0.5" tunnel
+  wait_line $SANDBOX/browser.log '*' || fail "browser not started"
+  assert_eq "$(<$SANDBOX/browser.log)" \
+    "google-chrome-stable --user-data-dir=/tmp/chromium-ssh-proxy-1080 --proxy-server=socks5://127.0.0.1:1080 --no-first-run --new-window" browser
+  wait_line $SANDBOX/ssh.log "-S $sock -O exit *" || fail "tunnel not closed after the browser"
+}
+
+test_ssh_browser_port_dir_and_browser_options() {
+  stub_ssh_browser brave-browser google-chrome-stable
+  load_conf --no-stubs
+  yuppssh-browser -p 9050 -d /tmp/prof -b brave-browser me@host >/dev/null || fail "failed"
+  [[ $(<$SANDBOX/ssh.log) == *"-D 127.0.0.1:9050 me@host"* ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+  wait_line $SANDBOX/browser.log '*' || fail "browser not started"
+  assert_eq "$(<$SANDBOX/browser.log)" \
+    "brave-browser --user-data-dir=/tmp/prof --proxy-server=socks5://127.0.0.1:9050 --no-first-run --new-window"
+}
+
+test_ssh_browser_prefers_chromium() {
+  stub_ssh_browser google-chrome-stable chromium
+  load_conf --no-stubs
+  yuppssh-browser host >/dev/null
+  wait_line $SANDBOX/browser.log '*' || fail "browser not started"
+  [[ $(<$SANDBOX/browser.log) == chromium\ * ]] || fail "got: $(<$SANDBOX/browser.log)"
+}
+
+test_ssh_browser_env_browser() {
+  stub_ssh_browser chromium vivaldi
+  YUPPSSH_BROWSER=vivaldi
+  load_conf --no-stubs
+  yuppssh-browser host >/dev/null
+  wait_line $SANDBOX/browser.log '*' || fail "browser not started"
+  [[ $(<$SANDBOX/browser.log) == vivaldi\ * ]] || fail "got: $(<$SANDBOX/browser.log)"
+}
+
+test_ssh_browser_no_browser_when_tunnel_fails() {
+  stub_ssh_browser chromium
+  touch $SANDBOX/ssh-fails
+  load_conf --no-stubs
+  yuppssh-browser host >/dev/null 2>&1 && fail "succeeded without a tunnel"
+  [[ ! -e $SANDBOX/browser.log ]] || fail "browser started"
+  return 0
+}
+
+# A tunnel already on the port (an earlier yuppssh-browser) is reused; only its
+# owner closes it.
+test_ssh_browser_reuses_running_tunnel() {
+  stub_ssh_browser chromium
+  touch $SANDBOX/up
+  load_conf --no-stubs
+  yuppssh-browser host >/dev/null || fail "failed"
+  wait_line $SANDBOX/browser.log '*' || fail "browser not started"
+  [[ $(<$SANDBOX/ssh.log) != *-fN* ]] || fail "second tunnel started"
+  zselect -t 20
+  [[ $(<$SANDBOX/ssh.log) != *"-O exit"* ]] || fail "closed a tunnel it doesn't own"
+  return 0
+}
+
+test_ssh_browser_kill_closes_tunnel() {
+  stub_ssh_browser chromium
+  touch $SANDBOX/up
+  load_conf --no-stubs
+  yuppssh-browser -k -p 9050 >/dev/null || fail "failed"
+  [[ $(<$SANDBOX/ssh.log) == *"-S $SANDBOX/yuppssh-browser-9050.sock -O exit"* ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+test_ssh_browser_kill_without_tunnel() {
+  stub_ssh_browser chromium
+  load_conf --no-stubs
+  yuppssh-browser -k 2>/dev/null && fail "succeeded without a tunnel"
+  [[ $(<$SANDBOX/ssh.log) != *"-O exit"* ]] || fail "sent exit"
+  return 0
+}
+
+test_ssh_browser_usage_errors() {
+  stub_ssh_browser chromium
+  load_conf --no-stubs
+  yuppssh-browser 2>/dev/null; assert_eq $? 2 "no host"
+  yuppssh-browser -p 99999 host 2>/dev/null; assert_eq $? 2 "bad port"
+  yuppssh-browser -x host 2>/dev/null; assert_eq $? 2 "unknown option"
+  [[ ! -e $SANDBOX/ssh.log ]] || fail "ran ssh"
+}
+
+test_ssh_browser_without_browser() {
+  stub_ssh_browser
+  load_conf --no-stubs
+  yuppssh-browser host 2>/dev/null; assert_eq $? 127
+  [[ ! -e $SANDBOX/ssh.log ]] || fail "ran ssh"
+}
+
+test_browser_tunnel_only_prints_proxy() {
+  stub_ssh_browser
+  load_conf --no-stubs
+  local out
+  out=$(yuppssh-browser -n -p 9050 me@host -i key) || fail "failed"
+  [[ $(<$SANDBOX/ssh.log) == *"-D 127.0.0.1:9050 -i key me@host"* ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+  [[ $out == *"proxy: socks5h://127.0.0.1:9050"* ]] || fail "no proxy URL: [$out]"
+  [[ $out == *"close: yuppssh-browser -k -p 9050"* ]] || fail "no close command: [$out]"
+  [[ $(<$SANDBOX/ssh.log) != *"-O exit"* ]] || fail "closed the tunnel"
+  return 0
+}
+
+test_browser_tunnel_only_reuses_tunnel() {
+  stub_ssh_browser
+  touch $SANDBOX/up
+  load_conf --no-stubs
+  local out=$(yuppssh-browser -n host)
+  [[ $(<$SANDBOX/ssh.log) != *-fN* ]] || fail "second tunnel started"
+  [[ $out == *"close: yuppssh-browser -k"(|$'\n'*) ]] || fail "close: [$out]"
+}
+
+test_browser_tunnel_only_takes_no_browser_options() {
+  stub_ssh_browser chromium
+  load_conf --no-stubs
+  yuppssh-browser -n -b chromium host 2>/dev/null; assert_eq $? 2 "-n -b"
+  yuppssh-browser -n -d /tmp/x host 2>/dev/null; assert_eq $? 2 "-n -d"
+  [[ ! -e $SANDBOX/ssh.log ]] || fail "ran ssh"
+}
+
+# yuppssh: help lists every yuppssh-* helper with its notes; COMMAND runs it.
+test_yuppssh_help_lists_helpers_and_their_notes() {
+  load_conf
+  local out=$(yuppssh --help)
+  local name
+  for name in gui vpn browser share; do
+    [[ $out == *$'\n'"  $name "* ]] || fail "$name not listed: $out"
+  done
+  [[ $out == *'--xpra-keep  xpra session'* ]] || fail "no yuppssh-gui notes"
+  [[ $out == *'-n  tunnel only'* ]] || fail "no yuppssh-browser notes"
+  assert_eq "$(yuppssh)" "$out" "no arguments"
+  assert_eq "$(yuppssh -h)" "$out" "-h"
+}
+
+test_yuppssh_runs_subcommand() {
+  load_conf
+  function yuppssh-vpn() { print -r -- "vpn ${(j:|:)@}" }
+  assert_eq "$(yuppssh vpn --dns 'a b')" "vpn --dns|a b"
+}
+
+test_yuppssh_unknown_subcommand() {
+  load_conf
+  local err
+  err=$(yuppssh nope 2>&1)
+  assert_eq $? 2 status
+  [[ $err == *'no command nope'*gui* ]] || fail "error: [$err]"
+}
+
+test_helpers_show_their_notes_on_help() {
+  load_conf
+  local name
+  for name in gui vpn browser share; do
+    [[ $(yuppssh-$name --help) == "yuppssh-$name "*' - '* ]] || fail "$name --help: $(yuppssh-$name --help)"
+  done
+  [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
+  return 0
+}
+
+# yuppssh-share: gost's stub stands in for the proxy (a sleep, so it can be
+# killed); ssh's logs its arguments, `-O check` succeeds once $SANDBOX/up
+# exists.
+stub_share() {
+  stub_cmd gost 'echo "$*" > '$SANDBOX'/gost.log; [ -e '$SANDBOX'/gost-fails ] && exit 1; exec /bin/sleep 30'
+  stub_cmd ssh 'echo "$*" >> '$SANDBOX'/ssh.log
+case " $* " in
+  *" -O check "*) [ -e '$SANDBOX'/up ] ;;
+  *" -fN "*) [ ! -e '$SANDBOX'/ssh-fails ] ;;
+esac'
+}
+
+test_share_starts_proxy_and_reverse_forward() {
+  load_conf --no-stubs
+  stub_share
+  local out
+  out=$(yuppssh-share me@box -J jump) || fail "failed"
+  assert_eq "$(<$SANDBOX/gost.log)" "-L auto://127.0.0.1:3128" gost
+  assert_eq "${${(f)"$(<$SANDBOX/ssh.log)"}[-1]}" \
+    "-fN -M -S $SANDBOX/yuppssh-share-3128.sock -o ExitOnForwardFailure=yes -R 127.0.0.1:3128:127.0.0.1:3128 -J jump me@box" ssh
+  [[ $out == *"export http_proxy=http://127.0.0.1:3128 https_proxy=http://127.0.0.1:3128"* ]] || fail "no exports: [$out]"
+  [[ $out == *"stop: yuppssh-share -k"(|$'\n'*) ]] || fail "no stop: [$out]"
+  local pid=$(<$SANDBOX/yuppssh-share-3128.pid)
+  kill -0 $pid 2>/dev/null || fail "gost not running"
+  kill $pid
+}
+
+test_share_kill_stops_forward_and_proxy() {
+  load_conf --no-stubs
+  stub_share
+  /bin/sleep 30 &
+  local pid=$!
+  print $pid >| $SANDBOX/yuppssh-share-8080.pid
+  : >| $SANDBOX/up
+  yuppssh-share -k -p 8080 >/dev/null || fail "failed"
+  [[ $(<$SANDBOX/ssh.log) == *"-S $SANDBOX/yuppssh-share-8080.sock -O exit"* ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+  wait $pid 2>/dev/null
+  kill -0 $pid 2>/dev/null && fail "gost still running"
+  [[ ! -e $SANDBOX/yuppssh-share-8080.pid ]] || fail "pidfile left"
+}
+
+test_share_kill_without_share() {
+  load_conf --no-stubs
+  stub_share
+  yuppssh-share -k 2>/dev/null; assert_eq $? 1
+}
+
+test_share_reuses_running_share() {
+  load_conf --no-stubs
+  stub_share
+  : >| $SANDBOX/up
+  yuppssh-share box >/dev/null || fail "failed"
+  [[ ! -e $SANDBOX/gost.log ]] || fail "started gost"
+  [[ $(<$SANDBOX/ssh.log) != *-fN* ]] || fail "second forward"
+  return 0
+}
+
+test_share_gost_fails() {
+  load_conf --no-stubs
+  stub_share
+  : >| $SANDBOX/gost-fails
+  local err
+  err=$(yuppssh-share box 2>&1 >/dev/null)
+  assert_eq $? 1 status
+  [[ $err == *'gost failed'* ]] || fail "error: [$err]"
+  [[ $(<$SANDBOX/ssh.log 2>/dev/null) != *-fN* ]] || fail "started the forward"
+  [[ ! -e $SANDBOX/yuppssh-share-3128.pid ]] || fail "pidfile left"
+}
+
+test_share_forward_fails_stops_proxy() {
+  load_conf --no-stubs
+  stub_share
+  : >| $SANDBOX/ssh-fails
+  yuppssh-share box >/dev/null 2>&1; assert_eq $? 1 status
+  [[ ! -e $SANDBOX/yuppssh-share-3128.pid ]] || fail "pidfile left"
+}
+
+test_share_usage_and_missing_gost() {
+  load_conf --no-stubs
+  yuppssh-share 2>/dev/null; assert_eq $? 2 "no host"
+  yuppssh-share -p 0 box 2>/dev/null; assert_eq $? 2 "bad port"
+  yuppssh-share box 2>/dev/null; assert_eq $? 127 "no gost"
 }
 
 test_zc_docker_ssh_runs_command_in_container() {

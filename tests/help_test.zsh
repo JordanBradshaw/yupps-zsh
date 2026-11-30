@@ -12,13 +12,15 @@ typeset -g CONF=$REPO_DIR/functions.d/27-functions-help.zsh
 source $REPO_DIR/tests/lib.zsh
 
 # load_conf [FILE CONTENT]...: source the help functions and point them at a
-# fixture directory holding the given files.
+# fixture directory holding the given files, which are sourced too: zhelp
+# lists only functions this shell defines.
 load_conf() {
   source $CONF
   _zc_help_dirs=($SANDBOX/notes)
   mkdir -p $SANDBOX/notes
   while (( $# >= 2 )); do
     print -r -- "$2" >| $SANDBOX/notes/$1
+    source $SANDBOX/notes/$1
     shift 2
   done
 }
@@ -73,6 +75,18 @@ test_zhelp_lists_public_documented_functions() {
   load_conf 10-a.zsh "$FIXTURE"
   local out=$(zhelp)
   assert_eq "${(j:|:)${(f)out}//  #/ }" 'bare no-arguments helper|greet say hello to NAME|indented defined inside a block'
+}
+
+# Notes for functions this shell doesn't define (Termux-only ones on a
+# desktop) are not listed or completed, but zhelp NAME still shows them.
+test_zhelp_skips_functions_not_defined_here() {
+  load_conf 10-a.zsh "$FIXTURE"
+  unfunction greet
+  local out=$(zhelp)
+  [[ $out != *greet* ]] || fail "listed greet: $out"
+  _describe() { print -rl -- "${(@P)${@[-1]}}" }
+  [[ $(_zhelp) != *greet* ]] || fail "completed greet"
+  [[ $(zhelp greet) == 'greet NAME - say hello to NAME'* ]] || fail "zhelp greet: $(zhelp greet)"
 }
 
 test_zhelp_all_includes_private_functions() {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# ssh stand-in for xpra (`xpra ... --ssh=zc-docker-ssh`), used by ssh-gui --docker: it runs
+# ssh stand-in for xpra (`xpra ... --ssh=zc-docker-ssh`), used by yuppssh-gui --docker: it runs
 # xpra's remote command in a docker container instead of on a host. xpra calls
 #   zc-docker-ssh [-l USER] [-p PORT] -T CONTAINER [-i KEY] COMMAND
 # and talks to COMMAND over stdin and stdout.

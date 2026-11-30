@@ -148,7 +148,7 @@ function _zc_tssh() {
 }
 
 # Hosts, or running containers after --docker.
-function _zc_ssh_gui_hosts() {
+function _zc_yuppssh_gui_hosts() {
   if (( ${words[(I)--docker]} )); then
     local -a names
     names=(${(f)"$(command docker ps --format '{{.Names}}' 2>/dev/null)"})
@@ -158,7 +158,7 @@ function _zc_ssh_gui_hosts() {
   fi
 }
 
-function _zc_ssh_gui() {
+function _zc_yuppssh_gui() {
   local modes='(--auto --waypipe --xpra --xpra-keep --xpra-kill --docker --proxy)'
   _arguments -S \
     "$modes--auto[waypipe, else xpra, else ssh -X (default)]" \
@@ -171,12 +171,12 @@ function _zc_ssh_gui() {
     '--display=[X display number]:display number' \
     '--net[give the x11docker container a network]' \
     '--clip[share the clipboard]' \
-    '1:host:_zc_ssh_gui_hosts' \
+    '1:host:_zc_yuppssh_gui_hosts' \
     '2:command:_command_names -e' \
     '*:argument:_files'
 }
 
-function _zc_ssh_vpn() {
+function _zc_yuppssh_vpn() {
   _arguments -S \
     '--dns[send DNS queries through the host]' \
     '-k[stop the tunnel via the host, or all of them]' \
@@ -184,14 +184,44 @@ function _zc_ssh_vpn() {
     '*:subnet (default 0/0)'
 }
 
-function _zc_ssh_browser() {
+function _zc_yuppssh_browser() {
   _arguments -S \
+    '(-d -b)-n[tunnel only, no browser]' \
     '-p[local SOCKS port]:port' \
-    '-d[browser profile dir]:directory:_directories' \
-    '-b[browser]:browser:_command_names -e' \
+    '(-n)-d[browser profile dir]:directory:_directories' \
+    '(-n)-b[browser]:browser:_command_names -e' \
     '-k[close the tunnel on the port]' \
     '1:host:_ssh_hosts' \
     '*:ssh argument:_files'
+}
+
+function _zc_yuppssh_share() {
+  _arguments -S \
+    '-p[proxy port, here and on the host]:port' \
+    '-k[stop the share on the port]' \
+    '1:host:_ssh_hosts' \
+    '*:ssh argument:_files'
+}
+
+# yuppssh COMMAND: the yuppssh-* functions, then COMMAND's own completion.
+function _zc_yuppssh() {
+  if (( CURRENT == 2 )); then
+    (( ${+functions[_zc_help_index]} )) && _zc_help_index
+    local name
+    local -a cmds
+    for name in ${(ok)functions[(I)yuppssh-*]}; do
+      cmds+=("${${name#yuppssh-}//:/\\:}:${_zc_help_summary[$name]}")
+    done
+    _describe -t commands 'yuppssh command' cmds
+    [[ $PREFIX == -* ]] && compadd -- --help
+    return
+  fi
+  local fn=$_comps[yuppssh-$words[2]]
+  [[ -n $fn ]] || return 1
+  shift words
+  (( CURRENT-- ))
+  words[1]=yuppssh-$words[1]
+  $fn
 }
 
 function _zc_completion_setup() {
@@ -209,11 +239,13 @@ function _zc_completion_setup() {
   compdef _zc_run_in_container run-in-container
   compdef _zc_printenv_pid printenv_pid
   compdef _zc_printenv_process printenv_process
-  compdef _zc_ssh_browser ssh-browser
   compdef _zc_tmux_sessions t
   compdef _zc_tssh tssh
-  compdef _zc_ssh_gui ssh-gui
-  compdef _zc_ssh_vpn ssh-vpn
+  compdef _zc_yuppssh yuppssh
+  compdef _zc_yuppssh_gui yuppssh-gui
+  compdef _zc_yuppssh_vpn yuppssh-vpn
+  compdef _zc_yuppssh_browser yuppssh-browser
+  compdef _zc_yuppssh_share yuppssh-share
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

@@ -44,7 +44,8 @@ function _zc_help_index() {
     done
 }
 
-##? zhelp [-a] [NAME] - list documented functions (-a includes _private ones), or show NAME's notes and where it is defined
+##? zhelp [-a] [NAME] - list documented functions defined in this shell (-a includes _private ones), or show NAME's notes and where it is defined
+##? NAME may be a function this shell doesn't define (a Termux-only one, say).
 function zhelp() {
     emulate -L zsh
     local all=0
@@ -70,6 +71,7 @@ function zhelp() {
     integer width=0
     for name in ${(ko)_zc_help_summary}; do
         [[ $name == _* ]] && (( ! all )) && continue
+        (( ${+functions[$name]} )) || continue
         names+=("$name")
         (( $#name > width )) && width=$#name
     done
@@ -78,13 +80,13 @@ function zhelp() {
     done
 }
 
-##? _zhelp - completion for zhelp: documented public function names with their summaries
+##? _zhelp - completion for zhelp: documented public functions defined in this shell, with their summaries
 function _zhelp() {
     _zc_help_index
     local name
     local -a described
     for name in ${(ko)_zc_help_summary}; do
-        [[ $name == _* ]] && continue
+        [[ $name == _* ]] || (( ! ${+functions[$name]} )) && continue
         described+=("${name//:/\\:}:$_zc_help_summary[$name]")
     done
     _describe -t functions 'documented function' described

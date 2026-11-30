@@ -92,6 +92,28 @@ test_docker_containers_daemon_down() {
   assert_eq "$err" ""
 }
 
+# yuppssh COMMAND: the yuppssh-* functions with their summaries.
+test_yuppssh_completes_commands() {
+  load_conf
+  function yuppssh-gui() { : }
+  function yuppssh-vpn() { : }
+  function _zc_help_index() { typeset -gA _zc_help_summary=(yuppssh-gui 'GUI apps' yuppssh-vpn 'a VPN') }
+  capture_describe
+  local -a words=(yuppssh '') ; integer CURRENT=2
+  local PREFIX=
+  _zc_yuppssh
+  assert_eq "${(j:,:)reply}" "gui:GUI apps,vpn:a VPN"
+}
+
+# After COMMAND, yuppssh-COMMAND's completion runs as if typed directly.
+test_yuppssh_hands_off_to_command_completion() {
+  load_conf
+  typeset -gA _comps=(yuppssh-vpn _fake_vpn)
+  function _fake_vpn() { print -r -- "${(j:,:)words} $CURRENT" }
+  local -a words=(yuppssh vpn --dns '') ; integer CURRENT=4
+  assert_eq "$(_zc_yuppssh)" "yuppssh-vpn,--dns, 3"
+}
+
 # ---------------------------------------------------------------------------
 # Generated completions
 # ---------------------------------------------------------------------------
@@ -226,11 +248,13 @@ test_setup_registers_repo_functions() {
   assert_eq "$_comps[run-in-container]" "_zc_run_in_container" run-in-container
   assert_eq "$_comps[printenv_pid]" "_zc_printenv_pid" printenv_pid
   assert_eq "$_comps[printenv_process]" "_zc_printenv_process" printenv_process
-  assert_eq "$_comps[ssh-browser]" "_zc_ssh_browser" ssh-browser
   assert_eq "$_comps[t]" "_zc_tmux_sessions" t
   assert_eq "$_comps[tssh]" "_zc_tssh" tssh
-  assert_eq "$_comps[ssh-gui]" "_zc_ssh_gui" ssh-gui
-  assert_eq "$_comps[ssh-vpn]" "_zc_ssh_vpn" ssh-vpn
+  assert_eq "$_comps[yuppssh]" "_zc_yuppssh" yuppssh
+  assert_eq "$_comps[yuppssh-gui]" "_zc_yuppssh_gui" yuppssh-gui
+  assert_eq "$_comps[yuppssh-vpn]" "_zc_yuppssh_vpn" yuppssh-vpn
+  assert_eq "$_comps[yuppssh-browser]" "_zc_yuppssh_browser" yuppssh-browser
+  assert_eq "$_comps[yuppssh-share]" "_zc_yuppssh_share" yuppssh-share
 }
 
 test_setup_tree_prefers_eza_completion() {
