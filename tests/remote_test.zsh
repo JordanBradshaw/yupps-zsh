@@ -1186,6 +1186,7 @@ test_ros_starts_both_bridges() {
   [[ $out == *"root@jet's ROS 2 (domain 0) is linked to domain 42 here"* ]] || fail "out: $out"
   [[ $out == *"export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=1"* ]] || fail "env: $out"
   [[ $out == *"docker run --net=host --ipc=host -e ROS_DOMAIN_ID=42"* ]] || fail "docker: $out"
+  [[ $out == *"ros2 in docker: alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=42 -e ROS_LOCALHOST_ONLY=1"*" ros:humble-ros-base ros2'"* ]] || fail "alias: $out"
   kill $(<$SANDBOX/yuppssh-ros.pid)
 }
 
@@ -1194,8 +1195,9 @@ test_ros_status_and_close() {
   stub_ros
   yuppssh-ros box >/dev/null || fail start
   local out=$(yuppssh-ros)
-  assert_eq "$out" "yuppssh-ros: box domain 0 <-> domain ${ROS_DOMAIN_ID:-0} here
-  bridge here: pid $(<$SANDBOX/yuppssh-ros.pid)" status
+  local -a l=(${(f)out})
+  assert_eq "$l[1,2]" "yuppssh-ros: box domain 0 <-> domain ${ROS_DOMAIN_ID:-0} here   bridge here: pid $(<$SANDBOX/yuppssh-ros.pid)" status
+  [[ $l[3] == "  ros2 in docker: alias ros2='docker run --rm -it"*"ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0} "* ]] || fail "status alias: $l[3]"
   [[ $(yuppssh-ros box) == "yuppssh-ros: a link is already up"* ]] || fail "reuse"
   local pid=$(<$SANDBOX/yuppssh-ros.pid)
   out=$(yuppssh-ros -k)
@@ -1220,6 +1222,19 @@ test_ros_allow_and_deny_config() {
   [[ $(<$SANDBOX/yuppssh-ros.json5) == '{ plugins: { ros2dds: { allow: { publishers: [".*(?:/odom).*"],'* ]] || fail "allow: $(<$SANDBOX/yuppssh-ros.json5)"
   yuppssh-ros -k >/dev/null
   yuppssh-ros --allow a --deny b box 2>/dev/null; assert_eq $? 2 "both"
+}
+
+test_ros_alias_with_and_without_big_buffers() {
+  load_conf --no-stubs
+  _zc_yuppssh_ros_alias 7
+  local def=$(</proc/sys/net/core/rmem_default)
+  if (( def < 4194304 )); then
+    assert_eq "$REPLY" "alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=7 -e ROS_LOCALHOST_ONLY=1 -v $REPO_DIR/share/yuppssh-ros/fastdds-big-buffers.xml:/yuppssh-fastdds.xml:ro -e FASTRTPS_DEFAULT_PROFILES_FILE=/yuppssh-fastdds.xml ros:humble-ros-base ros2'"
+  else
+    assert_eq "$REPLY" "alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=7 -e ROS_LOCALHOST_ONLY=1 ros:humble-ros-base ros2'"
+  fi
+  YUPPSSH_ROS_IMAGE=my/ros:jazzy _zc_yuppssh_ros_alias 7
+  [[ $REPLY == *" my/ros:jazzy ros2'" ]] || fail "image: $REPLY"
 }
 
 test_ros_failures() {

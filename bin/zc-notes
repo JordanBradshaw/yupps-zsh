@@ -1,10 +1,81 @@
 #!/usr/bin/env -S zsh -f
 #
-# zc-notes NAME: print the ##? notes of this plugin's function NAME, read from
-# its files (functions.d, zshrc.d) like zhelp; fail without notes. For fzf-tab
-# previews, which run in a zsh where the plugin's functions aren't defined.
-(( $# == 1 )) || { print -u2 "usage: zc-notes NAME"; exit 2 }
+# zc-notes [--color] [--mark WORD] NAME: print the ##? notes of this plugin's
+# function NAME, read from its files (functions.d, zshrc.d) like zhelp; fail
+# without notes. For fzf-tab previews, which run in a zsh where the plugin's
+# functions aren't defined.
+#   --color      the name, summary and usage on their own lines, flags,
+#                placeholders and `code` in color (Catppuccin Mocha, like
+#                the fzf-tab theme)
+#   --mark WORD  highlight the line about WORD (a flag being completed)
+setopt extended_glob
+integer color=0
+local mark=
+while (( $# )); do
+  case $1 in
+    --color) color=1; shift ;;
+    --mark) mark=$2; shift 2 ;;
+    *) break ;;
+  esac
+done
+(( $# == 1 )) || { print -u2 "usage: zc-notes [--color] [--mark WORD] NAME"; exit 2 }
 source ${0:A:h:h}/functions.d/27-functions-help.zsh
 _zc_help_index
 (( ${+_zc_help_notes[$1]} )) || exit 1
-print -r -- "$_zc_help_notes[$1]"
+local -a lines=("${(@f)_zc_help_notes[$1]}")
+if (( ! color )); then
+  print -rl -- $lines
+  exit 0
+fi
+
+local e=$'\e'
+local R="${e}[0m" NAME="${e}[1;38;2;203;166;247m" TEXT="${e}[38;2;205;214;244m" \
+  DIM="${e}[38;2;127;132;156m" FLAG="${e}[38;2;250;179;135m" ARG="${e}[38;2;166;227;161m" \
+  CODE="${e}[38;2;148;226;213m" MARK="${e}[48;2;49;50;68m" POINT="${e}[38;2;243;139;168m"
+
+# paint TEXT: flags, placeholders and `code` in color; $REPLY gets it.
+paint() {
+  local bt='`'
+  local -a parts=("${(@ps:$bt:)1}")
+  local out= p
+  integer i=0
+  for p in $parts; do
+    if (( i++ % 2 )); then
+      out+="$CODE$bt$p$bt$TEXT"
+      continue
+    fi
+    p=${p//(#b)((#s)|[[:space:]\[\(|,])(--#[[:alpha:]][[:alnum:]-]#)/$match[1]$FLAG$match[2]$TEXT}
+    (( $#places )) &&
+      p=${p//(#b)((#s)|[^[:alnum:]_\$])(${~places_pat})((#e)|[^[:alnum:]_])/$match[1]$ARG$match[2]$TEXT$match[3]}
+    out+=$p
+  done
+  REPLY=$TEXT$out$R
+}
+
+# The first line: NAME ARGS - summary.
+local first=$lines[1] usage summary
+if [[ $first == *' - '* ]]; then
+  usage=${first%% - *} summary=${first#* - }
+else
+  usage=$first summary=
+fi
+# Placeholders: the upper-case words of the usage (HOST, KEY, ...).
+local -a places=(${(u)${(M)${=${usage//[^A-Z0-9_]/ }}:#[A-Z][A-Z0-9_]#}})
+local places_pat=${(j:|:)places}
+print -r -- "$NAME$1$R"
+[[ -n $summary ]] && { paint $summary; print -r -- $REPLY }
+paint $usage
+print -r -- ""
+print -r -- "${DIM}usage$R  $REPLY"
+(( $#lines > 1 )) && print -r -- ""
+
+local line trimmed
+for line in $lines[2,-1]; do
+  paint $line
+  trimmed=${line##[[:space:]]#}
+  if [[ -n $mark && ( $trimmed == $mark([ ,=]*|) || $trimmed == *', '$mark([ ,=]*|) ) ]]; then
+    print -r -- "$MARK$POINT▶$R$MARK ${REPLY//$R/$R$MARK}$R"
+  else
+    print -r -- "  $REPLY"
+  fi
+done

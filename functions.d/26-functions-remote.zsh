@@ -968,6 +968,8 @@ function _zc_yuppssh_umount() {
 ##? HOST's bridge (zenoh-bridge-ros2dds, downloaded here once to
 ##? ~/.cache/yuppssh-ros) is copied over ssh to a temp dir in /tmp on every
 ##? start and deleted with it when the link closes; HOST needs no internet.
+##? It prints an alias for ros2 in docker on the right domain; the image is
+##? $YUPPSSH_ROS_IMAGE (default ros:humble-ros-base).
 ##? `yuppssh-ros` shows the link; `yuppssh-ros -k` closes it.
 function yuppssh-ros() {
     emulate -L zsh
@@ -1090,6 +1092,8 @@ kill \$c 2>/dev/null; wait \$c"
     print -r -- "yuppssh-ros: $host's ROS 2 (domain $rdom) is linked to domain $ldom here; \`yuppssh-ros -k\` closes it"
     print -r -- "  here:   export ROS_DOMAIN_ID=$ldom ROS_LOCALHOST_ONLY=1   (then ros2 topic list)"
     print -r -- "  docker: docker run --net=host --ipc=host -e ROS_DOMAIN_ID=$ldom -e ROS_LOCALHOST_ONLY=1 ..."
+    _zc_yuppssh_ros_alias $ldom
+    print -r -- "  ros2 in docker: $REPLY"
     _zc_yuppssh_ros_buffer_hint $host
 }
 
@@ -1130,9 +1134,20 @@ function _zc_yuppssh_ros_status() {
     print -r -- "yuppssh-ros: ${meta[1]:-?} domain ${meta[2]:-?} <-> domain ${meta[3]:-?} here${meta[5]:+ (${meta[5]})}"
     if [[ -n $pid ]]; then
         print -r -- "  bridge here: pid $pid${n:+; $n topic routes}"
+        _zc_yuppssh_ros_alias ${meta[3]:-0}
+        print -r -- "  ros2 in docker: $REPLY"
     else
         print -r -- "  bridge here: not running (yuppssh-ros -k, then start again)"
     fi
+}
+
+##? _zc_yuppssh_ros_alias DOMAIN - set $REPLY to an alias for ros2 in docker ($YUPPSSH_ROS_IMAGE, default ros:humble-ros-base) on DOMAIN, with the big-buffer Fast DDS profile when this machine's UDP buffer is small
+function _zc_yuppssh_ros_alias() {
+    local def xml=
+    { def=$(</proc/sys/net/core/rmem_default) } 2>/dev/null || def=0
+    (( def < 4194304 )) &&
+        xml=" -v ${_zc_remote_ros}/fastdds-big-buffers.xml:/yuppssh-fastdds.xml:ro -e FASTRTPS_DEFAULT_PROFILES_FILE=/yuppssh-fastdds.xml"
+    REPLY="alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=$1 -e ROS_LOCALHOST_ONLY=1$xml ${YUPPSSH_ROS_IMAGE:-ros:humble-ros-base} ros2'"
 }
 
 ##? _zc_yuppssh_ros_buffer_hint HOST - warn when this machine's UDP receive buffer is too small for large messages from the bridge
@@ -1140,7 +1155,7 @@ function _zc_yuppssh_ros_buffer_hint() {
     local def
     { def=$(</proc/sys/net/core/rmem_default) } 2>/dev/null || return 0
     (( def >= 4194304 )) && return 0
-    print -r -- "  large messages (images, point clouds) from $1 arrive slowly here: the UDP receive buffer is $(( def / 1024 )) KB. Either:"
+    print -r -- "  large messages (images, point clouds) from $1 arrive slowly here: the UDP receive buffer is $(( def / 1024 )) KB (the alias above handles it). Elsewhere:"
     print -r -- "    export FASTRTPS_DEFAULT_PROFILES_FILE=${(q)_zc_remote_ros}/fastdds-big-buffers.xml   (docker: -v it and -e it)"
     print -r -- "    sudo sysctl -w net.core.rmem_max=8388608 net.core.rmem_default=8388608   (until reboot)"
 }

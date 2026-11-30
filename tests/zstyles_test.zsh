@@ -101,18 +101,44 @@ test_command_preview_shows_function_notes() {
   local v
   zstyle -s ':fzf-tab:complete:-command-:' fzf-preview v
   local out=$(PATH=/usr/bin:/bin /usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=yuppssh-gui; $v")
-  [[ $out == 'yuppssh-gui [-i KEY] [MODE]'*' - run a GUI COMMAND on HOST'*'--xpra-keep'* ]] || fail "preview: $out"
+  out=${out//$'\e'\[[0-9;]#m/}
+  [[ $out == $'yuppssh-gui\nrun a GUI COMMAND on HOST'*$'\n\nusage  yuppssh-gui [-i KEY] [MODE]'*'--xpra-keep'* ]] || fail "preview: $out"
 }
 
 test_yuppssh_subcommand_preview_shows_notes() {
   load_conf
   local v
   zstyle -s ':fzf-tab:complete:yuppssh:' fzf-preview v || { fail "no preview"; return }
-  local out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=vpn; $v")
-  [[ $out == 'yuppssh-vpn [-i KEY] [--dns]'* ]] || fail "preview: $out"
+  local out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=vpn; words=(yuppssh vpn); $v")
+  out=${out//$'\e'\[[0-9;]#m/}
+  [[ $out == $'yuppssh-vpn\nroute SUBNETs'* ]] || fail "preview: $out"
+  # yuppssh vpn --dns: yuppssh-vpn's notes with --dns marked
+  out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=--dns; words=(yuppssh vpn --dns); $v")
+  out=${out//$'\e'\[[0-9;]#m/}
+  [[ $out == $'yuppssh-vpn\n'*$'\n\u25b6 --dns  send DNS'* ]] || fail "sub preview: $out"
+  # yuppssh-browser -n: its notes with -n marked
+  zstyle -s ':fzf-tab:complete:yuppssh-browser:' fzf-preview v || { fail "no yuppssh-* preview"; return }
+  out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=-n; words=(yuppssh-browser -n); $v")
+  out=${out//$'\e'\[[0-9;]#m/}
+  [[ $out == *$'\n\u25b6 -n  tunnel only'*$'\n  -p  local SOCKS'* ]] || fail "flag preview: $out"
   zstyle -s ':fzf-tab:complete:zhelp:' fzf-preview v || { fail "no zhelp preview"; return }
   out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=mkcd; $v")
-  [[ $out == 'mkcd DIR - '* ]] || fail "zhelp preview: $out"
+  out=${out//$'\e'\[[0-9;]#m/}
+  [[ $out == $'mkcd\ncreate DIR'* ]] || fail "zhelp preview: $out"
+}
+
+# The plugin's candidates are colored, a single group too.
+test_plugin_candidates_colored() {
+  load_conf
+  local -a v
+  local ctx
+  for ctx in yuppssh-browser yuppssh zhelp; do
+    zstyle -m ":fzf-tab:complete:$ctx:" single-group color || fail "$ctx: no single-group color"
+    zstyle -a ":fzf-tab:complete:$ctx:" group-colors v
+    assert_eq "$v[1]" $'\e[38;2;250;179;135m' "$ctx group color"
+  done
+  zstyle -m ':fzf-tab:complete:git:' single-group color && fail "colors git's lists too"
+  return 0
 }
 
 # A per-context fzf-flags would replace the global colors from 40-fzf-tab.

@@ -68,13 +68,27 @@ _zc_notes=${(q)_zc_notes}
 zstyle ':fzf-tab:complete:-command-:*' fzf-preview \
   '{ TLDR_PAGES_SOURCE_LOCATION=file:///nonexistent tldr --color $word ||
      MANWIDTH=$FZF_PREVIEW_COLUMNS man -- $word ||
-     '$_zc_notes' $word ||
+     '$_zc_notes' --color $word ||
      whence -v -- $word ||
      print -r -- ${(P)word} } 2>/dev/null'
 
-# yuppssh COMMAND: yuppssh-COMMAND's notes; zhelp NAME: NAME's
-zstyle ':fzf-tab:complete:yuppssh:*' fzf-preview $_zc_notes' yuppssh-$word'
-zstyle ':fzf-tab:complete:zhelp:*' fzf-preview $_zc_notes' $word'
+# This plugin's functions: their notes in color, with the line about the
+# flag under the cursor marked. yuppssh COMMAND: yuppssh-COMMAND's notes
+# ($words is the command line; its last word is the one being completed).
+# zhelp NAME: NAME's.
+zstyle ':fzf-tab:complete:yuppssh-*:*' fzf-preview \
+  $_zc_notes' --color --mark $word $words[1]'
+zstyle ':fzf-tab:complete:yuppssh:*' fzf-preview \
+  'if (( $#words > 2 )); then '$_zc_notes' --color --mark $word yuppssh-$words[2]
+   else '$_zc_notes' --color yuppssh-$word; fi'
+zstyle ':fzf-tab:complete:zhelp:*' fzf-preview $_zc_notes' --color $word'
+# Their candidates in color too, a single group (a list of flags) included:
+# fzf-tab leaves one group uncolored without single-group color. Catppuccin
+# Mocha: peach (like the flags in the notes), blue, green, mauve, teal, yellow.
+zstyle ':fzf-tab:complete:(yuppssh|yuppssh-*|zhelp):*' single-group color
+zstyle ':fzf-tab:complete:(yuppssh|yuppssh-*|zhelp):*' group-colors \
+  $'\e[38;2;250;179;135m' $'\e[38;2;137;180;250m' $'\e[38;2;166;227;161m' \
+  $'\e[38;2;203;166;247m' $'\e[38;2;148;226;213m' $'\e[38;2;249;226;175m'
 
 # Variables: current value
 zstyle ':fzf-tab:complete:(-parameter-|-brace-parameter-|export|unset|expand):*' fzf-preview \
