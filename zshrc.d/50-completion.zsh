@@ -147,6 +147,43 @@ function _zc_tssh() {
     '*:ssh argument:_files'
 }
 
+# Hosts, or running containers after --docker.
+function _zc_ssh_gui_hosts() {
+  if (( ${words[(I)--docker]} )); then
+    local -a names
+    names=(${(f)"$(command docker ps --format '{{.Names}}' 2>/dev/null)"})
+    _describe -t containers 'running container (or an image)' names
+  else
+    _ssh_hosts
+  fi
+}
+
+function _zc_ssh_gui() {
+  local modes='(--auto --waypipe --xpra --xpra-keep --xpra-kill --docker --proxy)'
+  _arguments -S \
+    "$modes--auto[waypipe, else xpra, else ssh -X (default)]" \
+    "$modes--waypipe[waypipe over ssh]" \
+    "$modes--xpra[xpra session that ends with the command]" \
+    "$modes--xpra-keep[xpra session that outlives the connection]" \
+    "$modes--xpra-kill[stop the xpra session]" \
+    "$modes--docker[a running container (xpra) or an image (x11docker)]" \
+    "$modes--proxy[ssh -X forwarding]" \
+    '--display=[X display number]:display number' \
+    '--net[give the x11docker container a network]' \
+    '--clip[share the clipboard]' \
+    '1:host:_zc_ssh_gui_hosts' \
+    '2:command:_command_names -e' \
+    '*:argument:_files'
+}
+
+function _zc_ssh_vpn() {
+  _arguments -S \
+    '--dns[send DNS queries through the host]' \
+    '-k[stop the tunnel via the host, or all of them]' \
+    '1:host:_ssh_hosts' \
+    '*:subnet (default 0/0)'
+}
+
 function _zc_ssh_browser() {
   _arguments -S \
     '-p[local SOCKS port]:port' \
@@ -175,6 +212,8 @@ function _zc_completion_setup() {
   compdef _zc_ssh_browser ssh-browser
   compdef _zc_tmux_sessions t
   compdef _zc_tssh tssh
+  compdef _zc_ssh_gui ssh-gui
+  compdef _zc_ssh_vpn ssh-vpn
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

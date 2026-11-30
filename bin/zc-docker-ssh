@@ -1,0 +1,19 @@
+#!/bin/sh
+# ssh stand-in for xpra (`xpra ... --ssh=zc-docker-ssh`), used by ssh-gui --docker: it runs
+# xpra's remote command in a docker container instead of on a host. xpra calls
+#   zc-docker-ssh [-l USER] [-p PORT] -T CONTAINER [-i KEY] COMMAND
+# and talks to COMMAND over stdin and stdout.
+
+container=
+while [ $# -gt 1 ]; do
+    case $1 in
+        -T) container=$2; shift 2 ;;
+        -l|-p|-i) shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -z "$container" ] || [ $# -ne 1 ]; then
+    echo "usage: zc-docker-ssh -T CONTAINER COMMAND" >&2
+    exit 2
+fi
+exec docker exec -i "$container" sh -c "$1"

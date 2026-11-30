@@ -229,6 +229,8 @@ test_setup_registers_repo_functions() {
   assert_eq "$_comps[ssh-browser]" "_zc_ssh_browser" ssh-browser
   assert_eq "$_comps[t]" "_zc_tmux_sessions" t
   assert_eq "$_comps[tssh]" "_zc_tssh" tssh
+  assert_eq "$_comps[ssh-gui]" "_zc_ssh_gui" ssh-gui
+  assert_eq "$_comps[ssh-vpn]" "_zc_ssh_vpn" ssh-vpn
 }
 
 test_setup_tree_prefers_eza_completion() {
