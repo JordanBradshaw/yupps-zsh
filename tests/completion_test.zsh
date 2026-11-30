@@ -252,6 +252,7 @@ test_setup_registers_repo_functions() {
   assert_eq "$_comps[tssh]" "_zc_tssh" tssh
   assert_eq "$_comps[yuppssh]" "_zc_yuppssh" yuppssh
   assert_eq "$_comps[yuppssh-gui]" "_zc_yuppssh_gui" yuppssh-gui
+  assert_eq "$_comps[yuppssh-code]" "_zc_yuppssh_code" yuppssh-code
   assert_eq "$_comps[yuppssh-vpn]" "_zc_yuppssh_vpn" yuppssh-vpn
   assert_eq "$_comps[yuppssh-browser]" "_zc_yuppssh_browser" yuppssh-browser
   assert_eq "$_comps[yuppssh-share]" "_zc_yuppssh_share" yuppssh-share

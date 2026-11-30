@@ -176,6 +176,15 @@ function _zc_yuppssh_gui() {
     '*:argument:_files'
 }
 
+function _zc_yuppssh_code() {
+  _arguments -S \
+    '--keep[session outlives the connection]' \
+    '--display=[xpra display number]:display number' \
+    '--clip[share the clipboard]' \
+    '1:host:_ssh_hosts' \
+    '*:path on the host'
+}
+
 function _zc_yuppssh_vpn() {
   _arguments -S \
     '--dns[send DNS queries through the host]' \
@@ -243,6 +252,7 @@ function _zc_completion_setup() {
   compdef _zc_tssh tssh
   compdef _zc_yuppssh yuppssh
   compdef _zc_yuppssh_gui yuppssh-gui
+  compdef _zc_yuppssh_code yuppssh-code
   compdef _zc_yuppssh_vpn yuppssh-vpn
   compdef _zc_yuppssh_browser yuppssh-browser
   compdef _zc_yuppssh_share yuppssh-share

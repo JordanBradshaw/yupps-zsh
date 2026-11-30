@@ -198,6 +198,51 @@ function _zc_yuppssh_pid() {
     [[ $p == <1-> ]] && kill -0 $p 2>/dev/null && print -r -- $p
 }
 
+##? yuppssh-code [--keep] [--display N] [--clip] [user@]HOST [PATH...] [-- XPRA_ARGS...] - VS Code from HOST in an xpra window here, with its own throwaway profile
+##? The profile is /tmp/yuppssh-code-UID on HOST, so a VS Code already running
+##? there (which would take the window) is left alone; settings and state
+##? don't persist across reboots. Extensions are shared (~/.vscode/extensions).
+##? The session ends when the VS Code window closes; Ctrl-C here only detaches
+##? (stop it with `yuppssh-gui --xpra-kill --display N HOST`).
+##? --keep     the session outlives the connection; reattach with
+##?            `yuppssh-gui --xpra-keep --display N HOST`
+##? --display  xpra display number (:N or N)
+##? --clip     share the clipboard
+function yuppssh-code() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local usage='usage: yuppssh-code [--keep] [--display N] [--clip] [user@]HOST [PATH...] [-- XPRA_ARGS...]'
+    local mode=--xpra
+    local -a opts
+    while (( $# )); do
+        case $1 in
+            --keep) mode=--xpra-keep ;;
+            --clip) opts+=(--clip) ;;
+            --display=*) opts+=($1) ;;
+            --display)
+                (( $# > 1 )) || { print -u2 -r -- $usage; return 2 }
+                opts+=(--display=$2)
+                shift ;;
+            -*) print -u2 -r -- $usage; return 2 ;;
+            *) break ;;
+        esac
+        shift
+    done
+    if (( ! $# )) || [[ -n ${opts[(r)--display=*]} && ${${opts[(r)--display=*]}#--display=} != (:|)<-> ]]; then
+        print -u2 -r -- $usage
+        return 2
+    fi
+    local host=$1
+    shift
+    integer sep=${@[(i)--]}
+    local -a paths=("${@[1,sep-1]}") tool=("${@[sep+1,-1]}")
+    # sh on HOST expands the uid. --wait keeps the launcher (the session's
+    # child) running until the window closes.
+    yuppssh-gui $mode $opts $host sh -c \
+        'exec code --wait --new-window --user-data-dir "/tmp/yuppssh-code-$(id -u)" "$@"' \
+        code "${paths[@]}" -- "${tool[@]}"
+}
+
 ##? yuppssh-vpn [--dns] [user@]HOST [SUBNET...] [-- TOOL_ARGS...] - route SUBNETs (default 0/0: everything) through HOST with sshuttle, in the background
 ##? --dns  send DNS queries through HOST too
 ##? TOOL_ARGS go to sshuttle, e.g. `yuppssh-vpn box 10.0.0.0/8 -- -x 10.0.0.1`.

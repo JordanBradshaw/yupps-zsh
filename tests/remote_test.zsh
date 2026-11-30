@@ -255,6 +255,58 @@ test_gui_auto_unreachable_host() {
   [[ $(<$SANDBOX/err) == *box* ]] || fail "no error: $(<$SANDBOX/err)"
 }
 
+# yuppssh-code: VS Code in an xpra session with its own profile in /tmp on
+# HOST, so an instance already running there doesn't take the window.
+# child_cmd OUT: the --start-child/--start command line from xpra's stub output.
+child_cmd() {
+  local line
+  for line in "${(f)1}"; do
+    [[ $line == --start(|-child)=* ]] && { print -r -- ${line#*=}; return }
+  done
+}
+
+# run_child CMDLINE: run it as HOST's shell would, with a stub code that
+# prints its arguments one per line.
+run_child() {
+  stub_cmd code 'printf "%s\n" code "$@"'
+  stub_cmd id 'echo 1000'
+  /bin/ln -sf /bin/sh $STUB_BIN/sh
+  /bin/sh -c "PATH=$STUB_BIN; $1"
+}
+
+test_code_runs_vscode_in_xpra_with_tmp_profile() {
+  load_conf
+  local out=$(yuppssh-code me@box '/srv/my repo')
+  assert_eq "${${(f)out}[1,3]}" "xpra start ssh://me@box/" "xpra start"
+  [[ $out == *$'\n'--exit-with-children=yes$'\n'* ]] || fail "session doesn't end with VS Code: $out"
+  assert_eq "$(joined "$(run_child "$(child_cmd $out)")")" \
+    "code|--wait|--new-window|--user-data-dir|/tmp/yuppssh-code-1000|/srv/my repo"
+}
+
+test_code_without_path() {
+  load_conf
+  local out=$(yuppssh-code box)
+  assert_eq "$(joined "$(run_child "$(child_cmd $out)")")" \
+    "code|--wait|--new-window|--user-data-dir|/tmp/yuppssh-code-1000"
+}
+
+test_code_keep_display_clip_and_tool_args() {
+  load_conf
+  local out=$(yuppssh-code --keep --display 7 --clip box /src -- --speaker=off)
+  assert_eq "${${(f)out}[1,3]}" "xpra start ssh://box/7" "xpra start"
+  [[ $out != *--exit-with-children* ]] || fail "keep session ends with VS Code"
+  [[ $out == *$'\n'--clipboard=yes$'\n'--speaker=off ]] || fail "options: $out"
+  assert_eq "$(joined "$(run_child "$(child_cmd $out)")")" \
+    "code|--wait|--new-window|--user-data-dir|/tmp/yuppssh-code-1000|/src"
+}
+
+test_code_usage_errors() {
+  load_conf
+  yuppssh-code 2>/dev/null; assert_eq $? 2 "no host"
+  yuppssh-code --bogus box 2>/dev/null; assert_eq $? 2 "unknown option"
+  yuppssh-code --display x box 2>/dev/null; assert_eq $? 2 "bad display"
+}
+
 # yuppssh-vpn: sshuttle's stub logs its arguments and, like the real one with
 # --daemon, writes the pidfile: the pid of a sleep that stands for it.
 stub_sshuttle() {
@@ -514,7 +566,7 @@ test_yuppssh_help_lists_helpers_and_their_notes() {
   load_conf
   local out=$(yuppssh --help)
   local name
-  for name in gui vpn browser share; do
+  for name in code gui vpn browser share; do
     [[ $out == *$'\n'"  $name "* ]] || fail "$name not listed: $out"
   done
   [[ $out == *'--xpra-keep  xpra session'* ]] || fail "no yuppssh-gui notes"
@@ -540,7 +592,7 @@ test_yuppssh_unknown_subcommand() {
 test_helpers_show_their_notes_on_help() {
   load_conf
   local name
-  for name in gui vpn browser share; do
+  for name in code gui vpn browser share; do
     [[ $(yuppssh-$name --help) == "yuppssh-$name "*' - '* ]] || fail "$name --help: $(yuppssh-$name --help)"
   done
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
