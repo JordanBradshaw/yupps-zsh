@@ -970,41 +970,53 @@ function _zc_yuppssh_umount() {
 ##? start and deleted with it when the link closes; HOST needs no internet.
 ##? It prints an alias for ros2 in docker on the right domain; the image is
 ##? $YUPPSSH_ROS_IMAGE (default ros:humble-ros-base).
-##? `yuppssh-ros` shows the link; `yuppssh-ros -k` closes it.
+##? Each link has its own port (-p), so several can run at once.
+##? `yuppssh-ros` shows the links; `yuppssh-ros -k [-p PORT]` closes one, or all.
 function yuppssh-ros() {
     emulate -L zsh
     setopt extended_glob
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-ros [-i KEY] [-d DOMAIN] [-D DOMAIN] [--allow REGEX | --deny REGEX] [-p PORT] [user@]HOST [SSH_ARGS...] | yuppssh-ros [-k]'
+    local usage='usage: yuppssh-ros [-i KEY] [-d DOMAIN] [-D DOMAIN] [--allow REGEX | --deny REGEX] [-p PORT] [user@]HOST [SSH_ARGS...] | yuppssh-ros [-k] [-p PORT]'
     zparseopts -D -F -A opts i: d: D: p: -allow: -deny: k 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
-    local dir=${XDG_RUNTIME_DIR:-/tmp}
-    local sock=$dir/yuppssh-ros.sock info=$dir/yuppssh-ros.info pidfile=$dir/yuppssh-ros.pid
-    local -a meta
-    { meta=(${(f)"$(<$info)"}) } 2>/dev/null
-
-    if (( ${+opts[-k]} )); then
-        local pid stopped=
-        command ssh -S $sock -O check yuppssh-ros >/dev/null 2>&1 &&
-            command ssh -S $sock -O exit yuppssh-ros 2>/dev/null && stopped=1
-        if pid=$(_zc_yuppssh_pid $pidfile); then
-            kill $pid && stopped=1
-        fi
-        zmodload -F zsh/files b:zf_rm
-        zf_rm -f -- $pidfile $info
-        if [[ -z $stopped ]]; then
-            print -u2 "yuppssh-ros: no link"
-            return 1
-        fi
-        print -r -- "yuppssh-ros: closed the link${meta[1]:+ to $meta[1]}; its bridge and files on ${meta[1]:-the host} are gone"
-        return 0
+    local dir=${XDG_RUNTIME_DIR:-/tmp} p
+    # State per port, so links on other ports are independent.
+    local -a ports
+    if (( ${+opts[-p]} )); then
+        ports=(${opts[-p]})
+    else
+        local -a infos=($dir/yuppssh-ros-<->.info(N))
+        ports=(${${infos:t:r}#yuppssh-ros-})
     fi
-    if (( ! $# )); then
-        if ! command ssh -S $sock -O check yuppssh-ros >/dev/null 2>&1; then
-            print -u2 "yuppssh-ros: no link (yuppssh-ros HOST starts one)"
+
+    if (( ${+opts[-k]} )) || (( ! $# )); then
+        integer n=0
+        for p in $ports; do
+            local base=$dir/yuppssh-ros-$p pid up=
+            command ssh -S $base.sock -O check yuppssh-ros >/dev/null 2>&1 && up=1
+            pid=$(_zc_yuppssh_pid $base.pid) || pid=
+            if [[ -z $up && -z $pid ]]; then
+                zmodload -F zsh/files b:zf_rm
+                zf_rm -f -- $base.info $base.pid
+                continue
+            fi
+            (( ++n ))
+            if (( ${+opts[-k]} )); then
+                local -a meta
+                { meta=(${(f)"$(<$base.info)"}) } 2>/dev/null
+                [[ -n $up ]] && command ssh -S $base.sock -O exit yuppssh-ros 2>/dev/null
+                [[ -n $pid ]] && kill $pid
+                zmodload -F zsh/files b:zf_rm
+                zf_rm -f -- $base.pid $base.info
+                print -r -- "yuppssh-ros: closed the link${meta[1]:+ to $meta[1]} on port $p; its bridge and files on ${meta[1]:-the host} are gone"
+            else
+                _zc_yuppssh_ros_status $p
+            fi
+        done
+        if (( ! n )); then
+            print -u2 -r -- "yuppssh-ros: no link${opts[-p]:+ on port $opts[-p]}${${opts[-k]-x}:+ (yuppssh-ros HOST starts one)}"
             return 1
         fi
-        _zc_yuppssh_ros_status
         return 0
     fi
 
@@ -1018,9 +1030,11 @@ function yuppssh-ros() {
         [[ -n $allow && -n $deny ]] && print -u2 "  (--allow and --deny don't go together)"
         return 2
     fi
+    local base=$dir/yuppssh-ros-$port
+    local sock=$base.sock info=$base.info pidfile=$base.pid
     if command ssh -S $sock -O check yuppssh-ros >/dev/null 2>&1; then
-        print -r -- "yuppssh-ros: a link is already up; \`yuppssh-ros -k\` closes it"
-        _zc_yuppssh_ros_status
+        print -r -- "yuppssh-ros: a link is already up on port $port; \`yuppssh-ros -k -p $port\` closes it, -p PORT starts another"
+        _zc_yuppssh_ros_status $port
         return 0
     fi
     (( ${+opts[-i]} )) && set -- -i ${opts[-i]} "$@"
@@ -1073,23 +1087,23 @@ ROS_DISTRO=\${ROS_DISTRO:-humble} ./zenoh-bridge-ros2dds -c cfg.json5 -d $rdom -
     --no-multicast-scouting -l tcp/127.0.0.1:$port & c=\$!
 while kill -0 \$PPID 2>/dev/null && kill -0 \$c 2>/dev/null; do sleep 1; done
 kill \$c 2>/dev/null; wait \$c"
-    command ssh -S $sock $host "sh -c ${(qq)run}" </dev/null >$dir/yuppssh-ros-remote.log 2>&1 &!
+    command ssh -S $sock $host "sh -c ${(qq)run}" </dev/null >$base-remote.log 2>&1 &!
 
-    local cfgfile=$dir/yuppssh-ros.json5
+    local cfgfile=$base.json5
     print -r -- $cfg >| $cfgfile
     ROS_DISTRO=${ROS_DISTRO:-humble} command $lbin -c $cfgfile -d $ldom --ros-localhost-only \
         --no-multicast-scouting -l tcp/127.0.0.1:$(( port + 1 )) -e tcp/127.0.0.1:$port \
-        -r 127.0.0.1:$(( port + 2 )) </dev/null >$dir/yuppssh-ros-local.log 2>&1 &!
+        -r 127.0.0.1:$(( port + 2 )) </dev/null >$base-local.log 2>&1 &!
     print -r -- $! >| $pidfile
     print -rl -- $host $rdom $ldom $port "${allow:+allow $allow}${deny:+deny $deny}" >| $info
     zmodload zsh/zselect
     zselect -t 100
     if ! kill -0 $(<$pidfile) 2>/dev/null; then
-        print -u2 -r -- "yuppssh-ros: the bridge here failed: $(tail -3 $dir/yuppssh-ros-local.log)"
-        yuppssh-ros -k >/dev/null 2>&1
+        print -u2 -r -- "yuppssh-ros: the bridge here failed: $(tail -3 $base-local.log)"
+        yuppssh-ros -k -p $port >/dev/null 2>&1
         return 1
     fi
-    print -r -- "yuppssh-ros: $host's ROS 2 (domain $rdom) is linked to domain $ldom here; \`yuppssh-ros -k\` closes it"
+    print -r -- "yuppssh-ros: $host's ROS 2 (domain $rdom) is linked to domain $ldom here; \`yuppssh-ros -k${${port:#17447}:+ -p $port}\` closes it"
     print -r -- "  here:   export ROS_DOMAIN_ID=$ldom ROS_LOCALHOST_ONLY=1   (then ros2 topic list)"
     print -r -- "  docker: docker run --net=host --ipc=host -e ROS_DOMAIN_ID=$ldom -e ROS_LOCALHOST_ONLY=1 ..."
     _zc_yuppssh_ros_alias $ldom
@@ -1120,18 +1134,21 @@ function _zc_yuppssh_ros_bin() {
     rm -f $d/$zip
 }
 
-##? _zc_yuppssh_ros_status - print the yuppssh-ros link and how many of the host's topics it bridges
+##? _zc_yuppssh_ros_status PORT - print the yuppssh-ros link on PORT and how many of the host's topics it bridges
 function _zc_yuppssh_ros_status() {
-    local dir=${XDG_RUNTIME_DIR:-/tmp} n=
+    local base=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-ros-$1 n=
     local -a meta
-    { meta=(${(f)"$(<$dir/yuppssh-ros.info)"}) } 2>/dev/null
+    { meta=(${(f)"$(<$base.info)"}) } 2>/dev/null
     local pid
-    pid=$(_zc_yuppssh_pid $dir/yuppssh-ros.pid) || pid=
-    if (( ${+commands[curl]} )); then
-        n=$(command curl -s -m 2 "http://127.0.0.1:$(( ${meta[4]:-17447} + 2 ))/@/*/ros2/route/topic/**" |
-            command grep -o '"key"' | command wc -l)
+    pid=$(_zc_yuppssh_pid $base.pid) || pid=
+    local json
+    if (( ${+commands[curl]} )) &&
+       json=$(command curl -fs -m 2 "http://127.0.0.1:$(( $1 + 2 ))/@/*/ros2/route/topic/**"); then
+        local q='"key"'
+        local -a parts=("${(@ps:$q:)json}")
+        n=$(( $#parts - 1 ))
     fi
-    print -r -- "yuppssh-ros: ${meta[1]:-?} domain ${meta[2]:-?} <-> domain ${meta[3]:-?} here${meta[5]:+ (${meta[5]})}"
+    print -r -- "yuppssh-ros: ${meta[1]:-?} domain ${meta[2]:-?} <-> domain ${meta[3]:-?} here, port $1${meta[5]:+ (${meta[5]})}"
     if [[ -n $pid ]]; then
         print -r -- "  bridge here: pid $pid${n:+; $n topic routes}"
         _zc_yuppssh_ros_alias ${meta[3]:-0}
@@ -1141,13 +1158,19 @@ function _zc_yuppssh_ros_status() {
     fi
 }
 
-##? _zc_yuppssh_ros_alias DOMAIN - set $REPLY to an alias for ros2 in docker ($YUPPSSH_ROS_IMAGE, default ros:humble-ros-base) on DOMAIN, with the big-buffer Fast DDS profile when this machine's UDP buffer is small
+##? _zc_yuppssh_ros_alias DOMAIN - set $REPLY to an alias for ros2 in docker ($YUPPSSH_ROS_IMAGE, default ros:humble-ros-base) on DOMAIN: Fast DDS LARGE_DATA like the robots, or the big-buffer profile when this machine's UDP buffer is small
 function _zc_yuppssh_ros_alias() {
-    local def xml=
+    local def dds
     { def=$(</proc/sys/net/core/rmem_default) } 2>/dev/null || def=0
-    (( def < 4194304 )) &&
-        xml=" -v ${_zc_remote_ros}/fastdds-big-buffers.xml:/yuppssh-fastdds.xml:ro -e FASTRTPS_DEFAULT_PROFILES_FILE=/yuppssh-fastdds.xml"
-    REPLY="alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=$1 -e ROS_LOCALHOST_ONLY=1$xml ${YUPPSSH_ROS_IMAGE:-ros:humble-ros-base} ros2'"
+    # The bridge's data arrives over UDP either way. LARGE_DATA (Humble's Fast
+    # DDS has no socket size for it) needs the system buffer to be big
+    # enough; the profile sets its own.
+    if (( def < 4194304 )); then
+        dds=" -v ${_zc_remote_ros}/fastdds-big-buffers.xml:/yuppssh-fastdds.xml:ro -e FASTRTPS_DEFAULT_PROFILES_FILE=/yuppssh-fastdds.xml"
+    else
+        dds=" -e FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA"
+    fi
+    REPLY="alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=$1 -e ROS_LOCALHOST_ONLY=1$dds ${YUPPSSH_ROS_IMAGE:-ros:humble-ros-base} ros2'"
 }
 
 ##? _zc_yuppssh_ros_buffer_hint HOST - warn when this machine's UDP receive buffer is too small for large messages from the bridge

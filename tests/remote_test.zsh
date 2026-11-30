@@ -1172,22 +1172,22 @@ test_ros_starts_both_bridges() {
   local out
   out=$(yuppssh-ros -i /k -d 0 -D 42 root@jet -J j) || fail "failed: $out"
   local -a log=(${(f)"$(<$SANDBOX/ssh.log)"})
-  assert_eq "$log[2]" "-fNM -S $SANDBOX/yuppssh-ros.sock -o ExitOnForwardFailure=yes -L 127.0.0.1:17447:127.0.0.1:17447 -i /k -J j root@jet" master
+  assert_eq "$log[2]" "-fNM -S $SANDBOX/yuppssh-ros-17447.sock -o ExitOnForwardFailure=yes -L 127.0.0.1:17447:127.0.0.1:17447 -i /k -J j root@jet" master
   assert_eq "$(<$SANDBOX/uploaded)" "bridge-aarch64" "uploaded the host's build"
   local run=$(<$SANDBOX/run.cmd)
-  [[ $run == "-S $SANDBOX/yuppssh-ros.sock root@jet sh -c "* ]] || fail "run: $run"
+  [[ $run == "-S $SANDBOX/yuppssh-ros-17447.sock root@jet sh -c "* ]] || fail "run: $run"
   [[ $run == *"/tmp/yuppssh-ros.abc123"* ]] || fail "dir: $run"
   [[ $run == *"-d 0 --ros-localhost-only"*"--no-multicast-scouting -l tcp/127.0.0.1:17447"* ]] || fail "remote args: $run"
   [[ $run == *'rm -rf'* ]] || fail "no cleanup: $run"
   zmodload zsh/zselect; zselect -t 30
   assert_eq "$(<$SANDBOX/local-bridge.args)" \
-    "-c $SANDBOX/yuppssh-ros.json5 -d 42 --ros-localhost-only --no-multicast-scouting -l tcp/127.0.0.1:17448 -e tcp/127.0.0.1:17447 -r 127.0.0.1:17449" local
-  assert_eq "$(<$SANDBOX/yuppssh-ros.json5)" "{}" config
+    "-c $SANDBOX/yuppssh-ros-17447.json5 -d 42 --ros-localhost-only --no-multicast-scouting -l tcp/127.0.0.1:17448 -e tcp/127.0.0.1:17447 -r 127.0.0.1:17449" local
+  assert_eq "$(<$SANDBOX/yuppssh-ros-17447.json5)" "{}" config
   [[ $out == *"root@jet's ROS 2 (domain 0) is linked to domain 42 here"* ]] || fail "out: $out"
   [[ $out == *"export ROS_DOMAIN_ID=42 ROS_LOCALHOST_ONLY=1"* ]] || fail "env: $out"
   [[ $out == *"docker run --net=host --ipc=host -e ROS_DOMAIN_ID=42"* ]] || fail "docker: $out"
   [[ $out == *"ros2 in docker: alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=42 -e ROS_LOCALHOST_ONLY=1"*" ros:humble-ros-base ros2'"* ]] || fail "alias: $out"
-  kill $(<$SANDBOX/yuppssh-ros.pid)
+  kill $(<$SANDBOX/yuppssh-ros-17447.pid)
 }
 
 test_ros_status_and_close() {
@@ -1196,30 +1196,58 @@ test_ros_status_and_close() {
   yuppssh-ros box >/dev/null || fail start
   local out=$(yuppssh-ros)
   local -a l=(${(f)out})
-  assert_eq "$l[1,2]" "yuppssh-ros: box domain 0 <-> domain ${ROS_DOMAIN_ID:-0} here   bridge here: pid $(<$SANDBOX/yuppssh-ros.pid)" status
+  assert_eq "$l[1,2]" "yuppssh-ros: box domain 0 <-> domain ${ROS_DOMAIN_ID:-0} here, port 17447   bridge here: pid $(<$SANDBOX/yuppssh-ros-17447.pid)" status
   [[ $l[3] == "  ros2 in docker: alias ros2='docker run --rm -it"*"ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0} "* ]] || fail "status alias: $l[3]"
-  [[ $(yuppssh-ros box) == "yuppssh-ros: a link is already up"* ]] || fail "reuse"
-  local pid=$(<$SANDBOX/yuppssh-ros.pid)
+  [[ $(yuppssh-ros box) == "yuppssh-ros: a link is already up on port 17447;"* ]] || fail "reuse"
+  local pid=$(<$SANDBOX/yuppssh-ros-17447.pid)
   out=$(yuppssh-ros -k)
-  [[ $out == "yuppssh-ros: closed the link to box; its bridge and files on box are gone" ]] || fail "close: $out"
+  [[ $out == "yuppssh-ros: closed the link to box on port 17447; its bridge and files on box are gone" ]] || fail "close: $out"
   zmodload zsh/zselect; zselect -t 20
   kill -0 $pid 2>/dev/null && { kill $pid; fail "local bridge still running" }
-  [[ ! -e $SANDBOX/up && ! -e $SANDBOX/yuppssh-ros.info ]] || fail "left state"
+  [[ ! -e $SANDBOX/up && ! -e $SANDBOX/yuppssh-ros-17447.info ]] || fail "left state"
   yuppssh-ros -k 2>/dev/null; assert_eq $? 1 "second close"
   yuppssh-ros 2>/dev/null; assert_eq $? 1 "status without link"
+}
+
+# Links on other ports are separate: one closes, the other stays.
+test_ros_links_per_port() {
+  load_conf --no-stubs
+  stub_ros
+  # The ssh stub's master marker per control socket.
+  stub_cmd ssh 'echo "$*" >> '$SANDBOX'/ssh.log
+sock=; prev=; for a; do [ "$prev" = -S ] && sock=$a; prev=$a; done
+m='$SANDBOX'/up.${sock##*/}
+case " $* " in
+  *" -O check "*) [ -e "$m" ] ;;
+  *" -O exit "*) /bin/rm -f "$m" ;;
+  *" -fNM "*) : > "$m" ;;
+  *" uname -m "*) echo aarch64 ;;
+  *"mktemp -d /tmp/yuppssh-ros."*) cat > /dev/null; echo /tmp/yuppssh-ros.abc123 ;;
+esac'
+  yuppssh-ros a >/dev/null || fail "first"
+  yuppssh-ros -p 27447 b >/dev/null || fail "second"
+  local out=$(yuppssh-ros)
+  [[ $out == *"a domain 0 <-> domain "*", port 17447"* && $out == *"b domain 0 <-> domain "*", port 27447"* ]] || fail "status: $out"
+  local pid2=$(<$SANDBOX/yuppssh-ros-27447.pid)
+  [[ $(yuppssh-ros -k -p 27447) == *"closed the link to b on port 27447"* ]] || fail "close second"
+  out=$(yuppssh-ros)
+  [[ $out == *"port 17447"* && $out != *"port 27447"* ]] || fail "first gone too: $out"
+  zmodload zsh/zselect; zselect -t 20
+  kill -0 $pid2 2>/dev/null && { kill $pid2; fail "second bridge still running" }
+  [[ $(yuppssh-ros -k) == *"closed the link to a on port 17447"* ]] || fail "close all"
 }
 
 test_ros_allow_and_deny_config() {
   load_conf --no-stubs
   stub_ros
   yuppssh-ros --deny 'image|"x"\d' box >/dev/null || fail start
-  local cfg=$(<$SANDBOX/yuppssh-ros.json5)
+  local cfg=$(<$SANDBOX/yuppssh-ros-17447.json5)
   local re='".*(?:image|\"x\"\\d).*"'
   assert_eq "$cfg" "{ plugins: { ros2dds: { deny: { publishers: [$re], subscribers: [$re], service_servers: [$re], service_clients: [$re], action_servers: [$re], action_clients: [$re] } } } }" cfg
   [[ $(<$SANDBOX/run.cmd) == *'deny: { publishers'* ]] || fail "host config"
   yuppssh-ros -k >/dev/null
   yuppssh-ros --allow=/odom box >/dev/null || fail allow
-  [[ $(<$SANDBOX/yuppssh-ros.json5) == '{ plugins: { ros2dds: { allow: { publishers: [".*(?:/odom).*"],'* ]] || fail "allow: $(<$SANDBOX/yuppssh-ros.json5)"
+  [[ $(<$SANDBOX/yuppssh-ros-17447.json5) == '{ plugins: { ros2dds: { allow: { publishers: [".*(?:/odom).*"],'* ]] || fail "allow: $(<$SANDBOX/yuppssh-ros-17447.json5)"
   yuppssh-ros -k >/dev/null
   yuppssh-ros --allow a --deny b box 2>/dev/null; assert_eq $? 2 "both"
 }
@@ -1231,7 +1259,7 @@ test_ros_alias_with_and_without_big_buffers() {
   if (( def < 4194304 )); then
     assert_eq "$REPLY" "alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=7 -e ROS_LOCALHOST_ONLY=1 -v $REPO_DIR/share/yuppssh-ros/fastdds-big-buffers.xml:/yuppssh-fastdds.xml:ro -e FASTRTPS_DEFAULT_PROFILES_FILE=/yuppssh-fastdds.xml ros:humble-ros-base ros2'"
   else
-    assert_eq "$REPLY" "alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=7 -e ROS_LOCALHOST_ONLY=1 ros:humble-ros-base ros2'"
+    assert_eq "$REPLY" "alias ros2='docker run --rm -it --net=host --ipc=host -e ROS_DOMAIN_ID=7 -e ROS_LOCALHOST_ONLY=1 -e FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA ros:humble-ros-base ros2'"
   fi
   YUPPSSH_ROS_IMAGE=my/ros:jazzy _zc_yuppssh_ros_alias 7
   [[ $REPLY == *" my/ros:jazzy ros2'" ]] || fail "image: $REPLY"
