@@ -57,18 +57,27 @@ zstyle ':fzf-tab:complete:git-checkout:*' fzf-preview \
 zstyle ':fzf-tab:complete:(\\|*/|)man:*' fzf-preview \
   'MANWIDTH=$FZF_PREVIEW_COLUMNS man -- $word 2>/dev/null'
 
-# Commands: tldr page, man page, or what the name resolves to.
+# Commands: tldr page, man page, this plugin's notes for its functions, or
+# what the name resolves to (previews run in a separate zsh that has none of
+# the shell's functions, so whence alone says "not found" for them).
 # The python tldr client downloads on a cache miss (~2s, and it ignores
 # TLDR_NETWORK_ENABLED); a file:// source makes misses fail fast while cached
 # pages, even stale ones, still render.
+typeset -g _zc_notes=${${(%):-%x}:A:h:h}/bin/zc-notes
+_zc_notes=${(q)_zc_notes}
 zstyle ':fzf-tab:complete:-command-:*' fzf-preview \
   '{ TLDR_PAGES_SOURCE_LOCATION=file:///nonexistent tldr --color $word ||
      MANWIDTH=$FZF_PREVIEW_COLUMNS man -- $word ||
+     '$_zc_notes' $word ||
      whence -v -- $word ||
      print -r -- ${(P)word} } 2>/dev/null'
+
+# yuppssh COMMAND: yuppssh-COMMAND's notes; zhelp NAME: NAME's
+zstyle ':fzf-tab:complete:yuppssh:*' fzf-preview $_zc_notes' yuppssh-$word'
+zstyle ':fzf-tab:complete:zhelp:*' fzf-preview $_zc_notes' $word'
 
 # Variables: current value
 zstyle ':fzf-tab:complete:(-parameter-|-brace-parameter-|export|unset|expand):*' fzf-preview \
   'print -r -- ${(P)word}'
 
-unset _zc_bat _zc_gdiff _zc_gshow
+unset _zc_bat _zc_gdiff _zc_gshow _zc_notes

@@ -1,0 +1,10 @@
+#!/usr/bin/env -S zsh -f
+#
+# zc-notes NAME: print the ##? notes of this plugin's function NAME, read from
+# its files (functions.d, zshrc.d) like zhelp; fail without notes. For fzf-tab
+# previews, which run in a zsh where the plugin's functions aren't defined.
+(( $# == 1 )) || { print -u2 "usage: zc-notes NAME"; exit 2 }
+source ${0:A:h:h}/functions.d/27-functions-help.zsh
+_zc_help_index
+(( ${+_zc_help_notes[$1]} )) || exit 1
+print -r -- "$_zc_help_notes[$1]"

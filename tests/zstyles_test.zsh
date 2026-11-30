@@ -94,6 +94,27 @@ test_fzf_tab_previews_defined() {
   done
 }
 
+# fzf-tab runs previews in a separate zsh, where this plugin's functions
+# aren't defined: their ##? notes come from the files instead.
+test_command_preview_shows_function_notes() {
+  load_conf
+  local v
+  zstyle -s ':fzf-tab:complete:-command-:' fzf-preview v
+  local out=$(PATH=/usr/bin:/bin /usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=yuppssh-gui; $v")
+  [[ $out == 'yuppssh-gui [MODE]'*' - run a GUI COMMAND on HOST'*'--xpra-keep'* ]] || fail "preview: $out"
+}
+
+test_yuppssh_subcommand_preview_shows_notes() {
+  load_conf
+  local v
+  zstyle -s ':fzf-tab:complete:yuppssh:' fzf-preview v || { fail "no preview"; return }
+  local out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=vpn; $v")
+  [[ $out == 'yuppssh-vpn [--dns]'* ]] || fail "preview: $out"
+  zstyle -s ':fzf-tab:complete:zhelp:' fzf-preview v || { fail "no zhelp preview"; return }
+  out=$(/usr/bin/env -i PATH=/usr/bin:/bin zsh -fc "word=mkcd; $v")
+  [[ $out == 'mkcd DIR - '* ]] || fail "zhelp preview: $out"
+}
+
 # A per-context fzf-flags would replace the global colors from 40-fzf-tab.
 test_fzf_flags_only_global() {
   stub_echo fzf
