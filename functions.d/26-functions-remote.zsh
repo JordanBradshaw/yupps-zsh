@@ -615,7 +615,7 @@ function _zc_yuppssh_aux() {
     local i=${@[(i)--]}
     pre=("$@[1,i-1]") post=("$@[i,-1]")
     (( i > $# )) && post=()
-    command ssh -S none -o ControlPath=none -o ForwardAgent=no -o ClearAllForwardings=yes $pre -a $post $host $cmd
+    command ssh -o ForwardAgent=no -o ClearAllForwardings=yes $pre -a -S none -o ControlPath=none $post $host $cmd
 }
 
 ##? _zc_yuppssh_probe HOST SSH_OPTS... - ask HOST (with sh) for its arch, the tools it lacks, a git without https, and whether /tmp runs files, tar and gzip; $REPLY is the lines
@@ -696,12 +696,12 @@ function _zc_yuppssh_ship() {
     [[ $p[gzip] == yes ]] && z=z
     # Run by sh on HOST: unpack the stream into a new temp dir and print it.
     local unpack='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
-if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir $d"; else rm -rf "$d"; exit 1; fi'
+if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir @N@ $d"; else rm -rf "$d"; exit 1; fi'
     stage=$(command mktemp -d "${TMPDIR:-/tmp}/yuppssh-stage.XXXXXX") || {
         print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)ok}: could not make a staging dir"
         return 0
     }
-    local out rline
+    local out rline nonce=$RANDOM$RANDOM$RANDOM$RANDOM
     local -a st
     {
         for i in {1..$#ok}; do
@@ -711,12 +711,12 @@ if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir $d"; else rm -rf "$d"; exit 1; f
             }
         done
         command tar -C $stage -c${z}f - tools |
-            _zc_yuppssh_aux $host "sh -c ${(qq)${unpack//@Z@/$z}}" "$@" >| $stage/out
+            _zc_yuppssh_aux $host "sh -c ${(qq)${${unpack//@Z@/$z}//@N@/$nonce}}" "$@" >| $stage/out
         st=(${pipestatus})
         out=$(<$stage/out)
         local -a dirs
         local x='[A-Za-z0-9]'
-        dirs=(${${(M)${(f)out}:#yuppssh-dir /tmp/yuppssh-proxy.${~x}${~x}${~x}${~x}${~x}${~x}}#yuppssh-dir })
+        dirs=(${${(M)${(f)out}:#yuppssh-dir $nonce /tmp/yuppssh-proxy.${~x}${~x}${~x}${~x}${~x}${~x}}#yuppssh-dir $nonce })
         d=
         (( $#dirs == 1 )) && d=$dirs[1]
         if (( $#dirs && (st[1] || st[2] || $#dirs > 1) )); then

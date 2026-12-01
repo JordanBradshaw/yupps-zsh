@@ -943,7 +943,7 @@ test_proxy_shell_aux_ssh_calls_disable_forwarding() {
   local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
   local c
   for c in $calls[1,2]; do
-    [[ $c == *"-S none -o ControlPath=none -o ForwardAgent=no -o ClearAllForwardings=yes -A -R 1:1:1 -a box"* ]] || fail "call: $c"
+    [[ $c == *"-o ForwardAgent=no -o ClearAllForwardings=yes -A -R 1:1:1 -a -S none -o ControlPath=none box"* ]] || fail "call: $c"
   done
   [[ $calls[3] == "-A -t "* ]] || fail "shell call: $calls[3]"
 }
@@ -974,18 +974,19 @@ test_proxy_shell_login_noise_does_not_break_upload() {
   [[ ! -e $up ]] || { /bin/rm -rf $up; fail "dir left: $up" }
 }
 
-test_proxy_shell_two_dir_records_fall_back() {
+test_proxy_shell_foreign_dir_record_is_ignored_and_kept() {
   load_conf --no-stubs
   stub_proxy_shell
   stub_ship_tools
   /bin/rm -f $STUB_BIN/git $STUB_BIN/make
-  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) echo "$*" >> '$SANDBOX'/tar-dirs; echo "yuppssh-dir /tmp/yuppssh-proxy.ZZZZZZ" ;; esac; exec /bin/tar "$@"'
-  local out err
-  out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
-  err=$(<$SANDBOX/err)
-  [[ $err == *"not shipping git, make: the upload failed"* && $out != *"shipped:"* ]] || fail "err: $err out: $out"
-  local up=${${(M)${(s: :)"$(<$SANDBOX/tar-dirs)"}:#/tmp/yuppssh-proxy.*}[1]}
-  [[ -n $up && ! -e $up ]] || { /bin/rm -rf $up; fail "upload dir left: $up" }
+  local foreign=$(/bin/mktemp -d /tmp/yuppssh-proxy.XXXXXX)
+  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) echo "$*" >> '$SANDBOX'/tar-dirs; echo "yuppssh-dir '$foreign'"; echo "yuppssh-dir 1 '$foreign'" ;; esac; exec /bin/tar "$@"'
+  local out
+  out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
+  local kept=0; [[ -d $foreign ]] && kept=1
+  /bin/rm -rf $foreign
+  assert_eq $kept 1 "foreign dir kept"
+  [[ $out == *"shipped: git, make"* ]] || fail "out: $out"
 }
 
 test_proxy_shell_aux_flags_go_before_double_dash() {
@@ -993,7 +994,15 @@ test_proxy_shell_aux_flags_go_before_double_dash() {
   stub_proxy_shell
   print exit | yuppssh-proxy-shell box -A -- >/dev/null 2>&1
   local c=${${(f)"$(<$SANDBOX/ssh-all.log)"}[1]}
-  [[ $c == *"-A -a -- box" ]] || fail "call: $c"
+  [[ $c == *"-A -a -S none -o ControlPath=none -- box" ]] || fail "call: $c"
+}
+
+test_proxy_shell_aux_caller_S_cannot_restore_master() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  print exit | yuppssh-proxy-shell box -S /tmp/master >/dev/null 2>&1
+  local c=${${(f)"$(<$SANDBOX/ssh-all.log)"}[1]}
+  [[ $c == *"-S /tmp/master -a -S none -o ControlPath=none box" ]] || fail "call: $c"
 }
 
 test_proxy_shell_docker_needs_docker_proxy_on() {
