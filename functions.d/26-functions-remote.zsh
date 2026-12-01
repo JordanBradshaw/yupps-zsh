@@ -590,6 +590,8 @@ function _zc_yuppssh_zot() {
 ##? With zot here, docker-proxy-on also makes HOST's docker pull Docker Hub
 ##? images through a cache here (zot on 127.0.0.1:${YUPPSSH_ZOT_PORT:-5050},
 ##? left running for later shells; on HOST it is PORT+1).
+##? docker login (e.g. to a private registry, pulled over the proxy) keeps its
+##? credentials in the temp dir (DOCKER_CONFIG), so they go on exit.
 ##? SSH_ARGS go to ssh before HOST, e.g. -A to use this machine's keys for git.
 function yuppssh-proxy-shell() {
     emulate -L zsh
@@ -631,7 +633,7 @@ function yuppssh-proxy-shell() {
     # has, then the shell; the dir goes when it ends, however it ends.
     local remote='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
 trap '\''rm -rf "$d"'\'' EXIT HUP INT TERM
-mkdir "$d/bin" &&
+mkdir "$d/bin" "$d/docker" &&
 printf "%s\n" '${(qq)rc}' >"$d/rc" &&
 printf "%s\n" '${(qq)wrap}' >"$d/bin/.wrap" &&
 chmod 755 "$d/bin/.wrap" || exit 1

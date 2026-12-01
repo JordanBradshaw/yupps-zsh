@@ -12,6 +12,10 @@ case $tool in
         note="its proxy options ($url)"
         set -- -o "Acquire::http::Proxy=$url" -o "Acquire::https::Proxy=$url" "$@" ;;
     docker)
+        # Logins go to the session dir (removed on exit), not ~/.docker;
+        # set here, after sudo, so sudo docker uses it too.
+        DOCKER_CONFIG=${dir%/bin}/docker
+        export DOCKER_CONFIG
         if [ -e "$dropin" ] && [ -e "$backup" ]; then
             note="the docker daemon's proxy and Docker Hub cache (docker-proxy-off undoes them)"
         elif [ -e "$dropin" ]; then

@@ -207,6 +207,7 @@ yuppssh-proxy() {
         else
             printf '  docker cache: off (no zot on @ORIGIN@)\n'
         fi
+        printf '  docker logins: this session only (kept in its temp dir, gone on exit)\n'
     fi
     _yp_clock
     printf '  commands here: yuppssh-time (set the clock from @ORIGIN@)%s, yuppssh-proxy (this again)\n' \

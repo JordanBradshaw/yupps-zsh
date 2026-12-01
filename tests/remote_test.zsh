@@ -781,6 +781,22 @@ test_proxy_shell_docker_needs_docker_proxy_on() {
   [[ $out == *HAS-ON* ]] || fail "no docker-proxy-on"
 }
 
+test_proxy_shell_docker_login_is_session_scoped() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_cmd docker 'echo "docker $* DOCKER_CONFIG=${DOCKER_CONFIG:-}"'
+  local out
+  out=$(print -l 'docker login r.azurecr.io' 'sudo docker pull r.azurecr.io/e/c:latest' \
+    'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
+  local d=${${(M)${(f)out}:#DIR=*}#DIR=}
+  [[ $d == /tmp/yuppssh-proxy.* ]] || fail "dir: [$d]"
+  [[ $out == *"docker login r.azurecr.io DOCKER_CONFIG=$d/docker"* ]] || fail "login: $out"
+  [[ $out == *"docker pull r.azurecr.io/e/c:latest DOCKER_CONFIG=$d/docker"* ]] || fail "sudo pull: $out"
+  [[ $out == *"docker logins: this session only"* ]] || fail "banner: $out"
+  [[ ! -e $d ]] || { /bin/rm -rf $d; fail "temp dir left" }
+  [[ ! -e $SANDBOX/remote/.docker ]] || fail "wrote ~/.docker"
+}
+
 test_proxy_shell_gost_fails() {
   load_conf --no-stubs
   stub_proxy_shell
