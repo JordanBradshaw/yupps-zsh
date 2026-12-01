@@ -188,4 +188,137 @@ test_gzip_post_body() {
   assert_eq $(git -C c rev-parse origin/main) $(git -C work/app rev-parse main) v0-fetch
 }
 
+# restart_server PREFIX: stop the server and start one with another prefix.
+restart_server() {
+  kill $SRV_PID 2>/dev/null
+  sleep 0.3
+  PREFIX=$1
+  start_server
+}
+
+test_encoded_dotdot_not_mirrored() {
+  setup_upstream; start_server
+  git init -q --bare -b main $SANDBOX/secret.git
+  git -C $SANDBOX/work/app push -q $SANDBOX/secret.git main
+  local code
+  code=$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/local/%252e%252e/secret.git/info/refs?service=git-upload-pack")
+  [[ $code == 200 ]] && fail "out-of-prefix repo served"
+  [[ -e $SANDBOX/data/yuppssh/git/local/%2e%2e ]] && fail "out-of-prefix repo mirrored"
+  python3 $CACHE_BIN --map "${PREFIX}%2e%2e/secret.git" $PREFIX 2>/dev/null && fail "%-escape accepted by --map"
+  python3 $CACHE_BIN --map "${PREFIX}-x/r.git" $PREFIX 2>/dev/null && fail "leading dash accepted"
+  return 0
+}
+
+test_symlink_out_of_root_rejected() {
+  setup_upstream; start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app.git c || fail "clone"
+  local d=$SANDBOX/data/yuppssh/git/local
+  mv $d/app.git $SANDBOX/outside.git
+  ln -s $SANDBOX/outside.git $d/app.git
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/local/app.git/info/refs?service=git-upload-pack")
+  [[ $code == 200 ]] && fail "symlinked mirror served"
+  return 0
+}
+
+test_prefix_change_reclones() {
+  setup_upstream; start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app.git c || fail "clone"
+  local up2=$SANDBOX/up2
+  mkdir -p $up2 w2
+  git clone -q --bare $UP/app.git $up2/app.git
+  git -C $SANDBOX/work/app checkout -q -b other
+  print other >| $SANDBOX/work/app/a
+  git -C $SANDBOX/work/app commit -qam other
+  git -C $SANDBOX/work/app push -q -f $up2/app.git other:main
+  restart_server file://$up2/
+  sleep 0.3
+  cgit clone -q ${PREFIX}app.git c2 || fail "clone after prefix change"
+  assert_eq $(<c2/a) other "mirror from new upstream"
+  restart_server file://$SANDBOX/nowhere/
+  sleep 0.3
+  local code
+  code=$(curl -s -o $SANDBOX/body -w '%{http_code}' "http://127.0.0.1:$PORT/local/app.git/info/refs?service=git-upload-pack")
+  assert_eq $code 502 "stale mirror not served when upstream changed and unreachable"
+}
+
+http_status_raw() {
+  python3 - $PORT "$1" <<'P'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(sys.argv[2].encode().decode("unicode_escape").encode("latin-1"))
+print(s.recv(100).split(b" ")[1].decode())
+P
+}
+
+test_chunked_framing() {
+  setup_upstream; start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app.git c || fail "clone"
+  local head='POST /local/app.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-git-upload-pack-request\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n'
+  assert_eq $(http_status_raw "${head}zz\r\n") 400 bad-size
+  assert_eq $(http_status_raw "${head}$(printf 'f%.0s' {1..5000})\r\n") 400 huge-size-line
+  assert_eq $(http_status_raw "${head}4\r\nabcdXX") 400 missing-chunk-crlf
+  local sha=$(git -C c rev-parse HEAD) want
+  want="want $sha"$'\n'
+  printf '%04x%s0000%s' $(( ${#want} + 4 )) $want 0009done$'\n' >| $SANDBOX/req
+  curl -s -H 'Transfer-Encoding: chunked' -H 'Content-Type: application/x-git-upload-pack-request' \
+    --data-binary @$SANDBOX/req -o $SANDBOX/resp http://127.0.0.1:$PORT/local/app.git/git-upload-pack
+  grep -aq PACK $SANDBOX/resp || fail "valid chunked request not served"
+}
+
+test_hanging_upstream() {
+  setup_upstream
+  PREFIX=ssh://git@hang.example.com/
+  print -r -- '#!/bin/sh
+sleep 3141 &
+wait' >| $SANDBOX/hang
+  chmod +x $SANDBOX/hang
+  export GIT_SSH_COMMAND=$SANDBOX/hang YUPPSSH_GIT_CLONE_TIMEOUT=1 YUPPSSH_GIT_FETCH_INTERVAL=5
+  start_server
+  local u="http://127.0.0.1:$PORT/hang.example.com/g/r.git/info/refs?service=git-upload-pack" t1 t2 c1 c2
+  c1=$(curl -s -o $SANDBOX/b1 -w '%{http_code} %{time_total}' $u)
+  c2=$(curl -s -o $SANDBOX/b2 -w '%{http_code} %{time_total}' $u)
+  sleep 0.3
+  local left=$(pgrep -f 'sleep 3141' | wc -l)
+  pkill -f 'sleep 3141'
+  assert_eq ${c1%% *} 502 first-status
+  assert_eq ${c2%% *} 502 second-status
+  grep -q timeout $SANDBOX/b1 || fail "reason not 'timeout': $(<$SANDBOX/b1)"
+  (( ${c2##* } < 0.5 )) || fail "second request waited again: $c2"
+  assert_eq $left 0 "orphaned descendants"
+}
+
+test_encoded_service_refused() {
+  setup_upstream; start_server
+  local base=http://127.0.0.1:$PORT/local/app.git
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' "$base/info/refs?service=git%2Dreceive%2Dpack") 403 encoded-service
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' "$base/info/refs?service=git-upload-archive") 403 other-service
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' -X POST "$base/git%2Dreceive%2Dpack") 403 encoded-post
+}
+
+test_objects_in_namespace() {
+  setup_upstream
+  git init -q --bare -b main $UP/team/objects/project.git
+  git -C $SANDBOX/work/app push -q $UP/team/objects/project.git main
+  start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}team/objects/project.git c || fail "clone of team/objects/project"
+  assert_eq $(<c/a) app content
+}
+
+test_no_git_stderr_or_query_leaked() {
+  setup_upstream; start_server
+  curl -s -o $SANDBOX/body "http://127.0.0.1:$PORT/local/missing.git/info/refs?service=git-upload-pack&x=secret123"
+  grep -q 'not found' $SANDBOX/body || fail "no controlled reason: $(<$SANDBOX/body)"
+  grep -q 'fatal' $SANDBOX/body && fail "git stderr in body"
+  grep -q $UP $SANDBOX/body && fail "upstream path in body"
+  sleep 0.2
+  grep -q secret123 $SANDBOX/data/git-cache.log && fail "query in log"
+  grep -q 'fatal' $SANDBOX/data/git-cache.log && fail "git stderr in log"
+  return 0
+}
+
 run_all

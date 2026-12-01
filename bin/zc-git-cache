@@ -5,7 +5,7 @@ zc-git-cache --map URL [PREFIX...]
 Read-only git smart-HTTP cache for yuppssh-proxy-shell. Serves bare mirrors
 kept under ROOT/KEY/PATH.git through `git http-backend` (protocol v0 and v2),
 cloning an upstream repo on first use and fetching it again on later
-info/refs requests (at most every 10 s). When the upstream is unreachable the
+info/refs requests (at most every 10 s, failures included). When the upstream is unreachable the
 last copy is served. Pushes (git-receive-pack) are refused with 403.
 
 PREFIX is a URL prefix as in YUPPSSH_GIT_MIRRORS (git@host:, https://host/,
@@ -24,27 +24,38 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 FETCH_INTERVAL = float(os.environ.get("YUPPSSH_GIT_FETCH_INTERVAL", 10))
-SERVICE_RE = re.compile(
-    r"^/(?P<repo>.+?)/(?P<rest>info/refs|git-upload-pack|git-receive-pack|HEAD|objects/.*)$"
+REST_RE = re.compile(
+    r"^(info/refs|git-upload-pack|git-receive-pack|HEAD|objects/info/packs"
+    r"|objects/[0-9a-f]{2}/[0-9a-f]{38,62}|objects/pack/pack-[0-9a-f]+\.(pack|idx))$"
 )
-SECRET_RE = re.compile(r"(://)[^/@\s]*@")
+MAX_LINE = 1024
+SLICE = 65536
 
 
-def redact(text):
-    return SECRET_RE.sub(r"\1***@", text)
+class BadRequest(Exception):
+    pass
 
 
-def last_line(text, default):
-    lines = text.strip().splitlines()
-    return redact(lines[-1]) if lines else default
+def classify(stderr):
+    """A fixed reason for a failed git run; never git's own text."""
+    t = stderr.lower()
+    if re.search(r"resolve|connection (refused|timed out|reset)|network|unreachable|unable to access|timed out", t):
+        return "upstream unreachable"
+    if re.search(r"authentication|permission denied|terminal prompts|could not read (username|password)|publickey", t):
+        return "authentication failed"
+    if re.search(r"not found|does not exist|does not appear to be a git|no such file", t):
+        return "repository not found"
+    return "upstream error"
 
 
 def prefix_key(prefix):
@@ -67,18 +78,24 @@ def parse_mirrors(prefixes):
 
 
 def clean_path(path):
-    """PATH without a trailing .git, or None if unsafe."""
+    """PATH without a trailing .git, or None if unsafe. PATH must already be
+    fully decoded: any remaining % is refused."""
     path = path.lstrip("/")
     if path.endswith(".git"):
         path = path[:-4]
-    if not path or "\\" in path or "\0" in path:
+    if not path or "%" in path or "\\" in path:
         return None
-    if any(s in ("", ".", "..") for s in path.split("/")):
-        return None
+    for comp in path.split("/"):
+        if comp in ("", ".", "..") or comp.startswith("-"):
+            return None
+        if any(ord(c) < 32 or ord(c) == 127 for c in comp):
+            return None
     return path
 
 
 def upstream_url(prefix, path):
+    if "://" in prefix:
+        path = quote(path, safe="/@:+,~")
     url = prefix + path
     if prefix.endswith((":", "/")):
         url += ".git"
@@ -98,12 +115,13 @@ def map_url(mirrors, url):
 
 class Cache:
     def __init__(self, root, mirrors, logfile):
-        self.root = root
+        self.root = os.path.realpath(root)
         self.mirrors = mirrors
         self.logfile = logfile
         self.loglock = threading.Lock()
         self.locks = {}
-        self.fetched = {}
+        self.attempted = {}
+        self.failed = {}
         self.guard = threading.Lock()
         self.clone_timeout = int(os.environ.get("YUPPSSH_GIT_CLONE_TIMEOUT", 600))
         self.fetch_timeout = int(os.environ.get("YUPPSSH_GIT_FETCH_TIMEOUT", 20))
@@ -124,63 +142,107 @@ class Cache:
     def repo_dir(self, key, path):
         return os.path.join(self.root, key, path + ".git")
 
-    def git(self, args, timeout):
-        return subprocess.run(
+    def contained(self, key, path):
+        """True if the mirror dir (and its temp names) stay inside the root
+        with no symlink on the way."""
+        cur = self.root
+        parts = [key] + path.split("/")
+        parts[-1] += ".git"
+        for comp in parts:
+            cur = os.path.join(cur, comp)
+            if os.path.islink(cur):
+                return False
+        for extra in (".tmp", ".old"):
+            if os.path.islink(cur + extra):
+                return False
+        real = os.path.realpath(cur)
+        return real.startswith(self.root + os.sep)
+
+    def run_git(self, args, timeout):
+        """Run git in its own process group. Returns None on success, else a
+        fixed reason. A timeout kills the whole group and reaps it."""
+        p = subprocess.Popen(
             ["git"] + args,
             env=self.env,
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            try:
+                _, err = p.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.kill_group(p)
+                p.communicate()
+                return "timeout"
+            return None if p.returncode == 0 else classify(err)
+        finally:
+            self.kill_group(p)
+
+    @staticmethod
+    def kill_group(p):
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    def remote_url(self, directory):
+        r = subprocess.run(
+            ["git", "-C", directory, "config", "--get", "remote.origin.url"],
             capture_output=True,
             text=True,
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
         )
+        return r.stdout.strip() if r.returncode == 0 else None
 
     def refresh(self, key, path):
-        """Make the mirror current. Returns None, or an error string when no
+        """Make the mirror current. Returns None, or a reason string when no
         usable mirror exists."""
         prefixes = self.mirrors.get(key)
         if not prefixes:
             return "unknown mirror key"
+        if not self.contained(key, path):
+            return "unsafe cache path"
+        upstream = upstream_url(prefixes[0], path)
         directory = self.repo_dir(key, path)
         name = key + "/" + path
         with self.lock(name):
-            if os.path.isdir(directory):
-                if time.time() - self.fetched.get(name, 0) < FETCH_INTERVAL:
+            exists = os.path.isdir(directory)
+            if exists and self.remote_url(directory) == upstream:
+                if time.time() - self.attempted.get(name, 0) < FETCH_INTERVAL:
                     return None
-                try:
-                    r = self.git(
-                        ["-C", directory, "remote", "update", "--prune"],
-                        self.fetch_timeout,
-                    )
-                    ok, detail = r.returncode == 0, r.stderr
-                except subprocess.TimeoutExpired:
-                    ok, detail = False, "timeout"
-                if ok:
-                    self.fetched[name] = time.time()
-                    self.log("fetched %s" % name)
+                reason = self.run_git(
+                    ["-C", directory, "remote", "update", "--prune"], self.fetch_timeout
+                )
+                self.attempted[name] = time.time()
+                if reason:
+                    self.log("fetch failed for %s (%s), serving last copy" % (name, reason))
                 else:
-                    self.log(
-                        "fetch failed for %s, serving last copy: %s"
-                        % (name, last_line(detail, "unknown error"))
-                    )
+                    self.log("fetched %s" % name)
                 return None
-            tmp = directory + ".tmp"
+            failed = self.failed.get(name)
+            if failed and time.time() - failed[0] < FETCH_INTERVAL:
+                return failed[1]
+            tmp, old = directory + ".tmp", directory + ".old"
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(os.path.dirname(directory), exist_ok=True)
-            try:
-                r = self.git(
-                    ["clone", "--mirror", upstream_url(prefixes[0], path), tmp],
-                    self.clone_timeout,
-                )
-                ok, detail = r.returncode == 0, r.stderr
-            except subprocess.TimeoutExpired:
-                ok, detail = False, "clone timed out"
-            if not ok:
+            reason = self.run_git(["clone", "--mirror", upstream, tmp], self.clone_timeout)
+            if reason:
                 shutil.rmtree(tmp, ignore_errors=True)
-                reason = last_line(detail, "clone failed")
+                if exists:
+                    reason = "upstream changed and cannot be mirrored: " + reason
+                self.failed[name] = (time.time(), reason)
                 self.log("clone failed for %s: %s" % (name, reason))
                 return reason
+            shutil.rmtree(old, ignore_errors=True)
+            if exists:
+                os.rename(directory, old)
             os.rename(tmp, directory)
-            self.fetched[name] = time.time()
+            shutil.rmtree(old, ignore_errors=True)
+            self.failed.pop(name, None)
+            self.attempted[name] = time.time()
             self.log("cloned %s" % name)
             return None
 
@@ -189,8 +251,11 @@ def make_handler(cache):
     class Handler(BaseHTTPRequestHandler):
         server_version = "zc-git-cache"
 
-        def log_message(self, fmt, *args):
-            cache.log("%s %s" % (self.address_string(), redact(fmt % args)))
+        def log_request(self, code="-", size="-"):
+            cache.log("%s %s %s %s" % (self.client_address[0], self.command, urlsplit(self.path).path, code))
+
+        def log_error(self, fmt, *args):
+            cache.log("%s request error" % self.client_address[0])
 
         def fail(self, code, text):
             body = (text + "\n").encode()
@@ -203,50 +268,92 @@ def make_handler(cache):
 
         def do_GET(self):
             url = urlsplit(self.path)
-            raw = unquote(url.path)
+            decoded = unquote(url.path)
             query = url.query
-            if "git-receive-pack" in raw or "git-receive-pack" in query:
-                return self.fail(403, "read-only git cache: push to the real remote")
-            m = SERVICE_RE.match(raw)
-            if not m:
+            if not decoded.startswith("/") or "%" in decoded:
                 return self.fail(404, "not found")
-            repo, rest = m.group("repo"), m.group("rest")
-            key, _, sub = repo.partition("/")
+            idx = decoded.find(".git/")
+            if idx < 0:
+                return self.fail(404, "not found")
+            key, _, sub = decoded[1:idx].partition("/")
+            rest = decoded[idx + 5:]
             path = clean_path(sub)
-            if key not in cache.mirrors or path is None:
+            if key not in cache.mirrors or path is None or not REST_RE.match(rest):
                 return self.fail(404, "not found")
+            if rest == "git-receive-pack":
+                return self.fail(403, "read-only git cache: push to the real remote")
             if rest == "info/refs":
+                service = parse_qs(query).get("service", [None])[0]
+                if service != "git-upload-pack":
+                    return self.fail(403, "only git-upload-pack is served")
                 err = cache.refresh(key, path)
                 if err:
                     return self.fail(502, "cannot mirror %s/%s: %s" % (key, path, err))
-            if not os.path.isdir(cache.repo_dir(key, path)):
+            if not cache.contained(key, path) or not os.path.isdir(cache.repo_dir(key, path)):
                 return self.fail(404, "not mirrored")
-            self.cgi("/%s/%s.git/%s" % (key, path, rest), query)
+            try:
+                body = self.spool_body()
+            except BadRequest:
+                self.close_connection = True
+                return self.fail(400, "bad request body")
+            with body:
+                self.cgi("/%s/%s.git/%s" % (key, path, rest), query, body)
 
         do_POST = do_GET
         do_HEAD = do_GET
 
-        def request_body(self):
-            """Yield the request body, decoding chunked transfer."""
-            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
-                while True:
-                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
-                    if size == 0:
-                        while self.rfile.readline().strip():
-                            pass
-                        return
-                    yield self.rfile.read(size)
-                    self.rfile.readline()
-            else:
-                left = int(self.headers.get("Content-Length") or 0)
-                while left > 0:
-                    chunk = self.rfile.read(min(65536, left))
-                    if not chunk:
-                        return
-                    left -= len(chunk)
-                    yield chunk
+        def spool_body(self):
+            """Read the request body in bounded slices into a temp file."""
+            f = tempfile.TemporaryFile()
+            try:
+                if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                    while True:
+                        line = self.rfile.readline(MAX_LINE + 1)
+                        if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                            raise BadRequest
+                        try:
+                            size = int(line.split(b";")[0].strip(), 16)
+                        except ValueError:
+                            raise BadRequest
+                        if size < 0:
+                            raise BadRequest
+                        if size == 0:
+                            while True:
+                                t = self.rfile.readline(MAX_LINE + 1)
+                                if len(t) > MAX_LINE:
+                                    raise BadRequest
+                                if t in (b"\r\n", b"\n", b""):
+                                    break
+                            break
+                        left = size
+                        while left:
+                            chunk = self.rfile.read(min(SLICE, left))
+                            if not chunk:
+                                raise BadRequest
+                            f.write(chunk)
+                            left -= len(chunk)
+                        if self.rfile.read(2) != b"\r\n":
+                            raise BadRequest
+                else:
+                    try:
+                        left = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        raise BadRequest
+                    if left < 0:
+                        raise BadRequest
+                    while left > 0:
+                        chunk = self.rfile.read(min(SLICE, left))
+                        if not chunk:
+                            raise BadRequest
+                        f.write(chunk)
+                        left -= len(chunk)
+                f.seek(0)
+                return f
+            except BaseException:
+                f.close()
+                raise
 
-        def cgi(self, path_info, query):
+        def cgi(self, path_info, query, body):
             env = {
                 k: v
                 for k, v in os.environ.items()
@@ -260,6 +367,12 @@ def make_handler(cache):
                 REMOTE_ADDR=self.client_address[0],
                 GIT_PROJECT_ROOT=cache.root,
                 GIT_HTTP_EXPORT_ALL="1",
+                GIT_CONFIG_COUNT="2",
+                GIT_CONFIG_KEY_0="http.receivepack",
+                GIT_CONFIG_VALUE_0="false",
+                GIT_CONFIG_KEY_1="http.uploadarchive",
+                GIT_CONFIG_VALUE_1="false",
+                CONTENT_LENGTH=str(os.fstat(body.fileno()).st_size),
             )
             for src, dst in (
                 ("Content-Type", "CONTENT_TYPE"),
@@ -271,30 +384,13 @@ def make_handler(cache):
             proto = self.headers.get("Git-Protocol")
             if proto:
                 env["HTTP_GIT_PROTOCOL"] = env["GIT_PROTOCOL"] = proto
-            if self.headers.get("Content-Length") and "Transfer-Encoding" not in self.headers:
-                env["CONTENT_LENGTH"] = self.headers["Content-Length"]
             proc = subprocess.Popen(
                 [cache.backend],
                 env=env,
-                stdin=subprocess.PIPE,
+                stdin=body,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-
-            def feed():
-                try:
-                    for chunk in self.request_body():
-                        proc.stdin.write(chunk)
-                except (OSError, ValueError):
-                    pass
-                finally:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-
-            feeder = threading.Thread(target=feed, daemon=True)
-            feeder.start()
             status, headers = 200, []
             while True:
                 line = proc.stdout.readline()
@@ -311,7 +407,7 @@ def make_handler(cache):
             self.end_headers()
             try:
                 while True:
-                    chunk = proc.stdout.read1(65536)
+                    chunk = proc.stdout.read1(SLICE)
                     if not chunk:
                         break
                     if self.command != "HEAD":
@@ -319,7 +415,6 @@ def make_handler(cache):
             except (BrokenPipeError, ConnectionResetError):
                 proc.kill()
             proc.wait()
-            feeder.join(timeout=1)
 
     return Handler
 
