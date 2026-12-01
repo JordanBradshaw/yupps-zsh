@@ -831,6 +831,176 @@ test_proxy_shell_docker_banner_mentions_cache() {
   [[ $out == *"[yuppssh-proxy] docker via nothing: the daemon pulls; run docker-proxy-on first"* ]] || fail "note: $out"
 }
 
+# docker-proxy-on/off with the cache: daemon.json and the drop-in live in the
+# sandbox; systemctl's stub logs its arguments and, while
+# $SANDBOX/restart-fails exists, fails one `restart` (and removes the file);
+# dockerd's stub has --validate and fails it while $SANDBOX/validate-fails exists.
+stub_docker_cache() {
+  stub_proxy_shell
+  stub_cmd docker 'echo "docker $*"'
+  stub_cmd systemctl 'echo "$*" >> '$SANDBOX'/systemctl.log
+case "$*" in restart*) [ -e '$SANDBOX'/restart-fails ] && { /bin/rm -f '$SANDBOX'/restart-fails; exit 1; } ;; esac
+exit 0'
+  stub_cmd dockerd 'case "$*" in --help) echo "  --validate   Validate daemon configuration and exit" ;;
+*--validate*) [ ! -e '$SANDBOX'/validate-fails ] ;; esac'
+  local t
+  for t in cp tee python3 jq; do
+    [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
+  done
+  /bin/mkdir -p $SANDBOX/etc
+  export YUPPSSH_DOCKER_JSON=$SANDBOX/etc/daemon.json YUPPSSH_DOCKER_DROPIN=$SANDBOX/etc/dropin.conf
+  function _zc_yuppssh_zot() { REPLY=5050 }
+}
+
+# json_mirrors FILE: FILE's registry-mirrors and its other keys, as
+# "m1,m2|key1,key2"; the test is skipped without python3.
+json_mirrors() {
+  /usr/bin/python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+print(",".join(d.get("registry-mirrors",[]))+"|"+",".join(sorted(k for k in d if k!="registry-mirrors")))' $1
+}
+need_python3() {
+  [[ -x /usr/bin/python3 ]] || { print -u2 "    (skipped: no python3 to read JSON)"; exit 0 }
+}
+
+# Run COMMANDS in a proxy shell on box, snapshotting daemon.json after each
+# as $SANDBOX/snap.N (absent: no file).
+cache_session() {
+  local -a lines
+  local c
+  integer n=0
+  for c in "$@"; do
+    (( ++n ))
+    lines+=("$c; echo rc$n=\$?" "cp \"\$YUPPSSH_DOCKER_JSON\" $SANDBOX/snap.$n 2>/dev/null")
+  done
+  print -l -- $lines exit | yuppssh-proxy-shell box 2>&1
+}
+
+test_docker_on_creates_json_when_absent() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_JSON.yuppssh-proxy" > '$SANDBOX'/backup.1' docker-proxy-off)
+  [[ $out == *rc1=0* && $out == *rc3=0* ]] || fail "status: $out"
+  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130|" "mirrors"
+  assert_eq "$(<$SANDBOX/backup.1)" "yuppssh-proxy: absent" backup
+  [[ ! -e $SANDBOX/snap.3 && ! -e $YUPPSSH_DOCKER_JSON ]] || fail "daemon.json left"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+  assert_eq "$(grep -c '^restart docker' $SANDBOX/systemctl.log)" 2 "one restart each for on and off"
+}
+
+test_docker_on_merges_and_off_restores_exactly() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"log-driver":"local","registry-mirrors":["https://m.example"]}' >| $YUPPSSH_DOCKER_JSON
+  /bin/cp $YUPPSSH_DOCKER_JSON $SANDBOX/orig.json
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130,https://m.example|log-driver" merged
+  /usr/bin/cmp -s $YUPPSSH_DOCKER_JSON $SANDBOX/orig.json || fail "not restored: $(<$YUPPSSH_DOCKER_JSON)"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
+}
+
+test_docker_on_merges_with_jq() {
+  need_python3
+  [[ -x /usr/bin/jq ]] || { print -u2 "    (skipped: no jq)"; return 0 }
+  load_conf --no-stubs
+  stub_docker_cache
+  /bin/rm -f $STUB_BIN/python3
+  print -r -- '{"debug":true,"registry-mirrors":["https://m.example","http://127.0.0.1:3130/"]}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130,https://m.example|debug" merged
+}
+
+test_docker_on_recovers_stale_backup() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"debug":true,"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_JSON.yuppssh-proxy" > '$SANDBOX'/backup.2')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/backup.2)" '{"debug":true}' "backup is the original"
+  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130|debug" "mirror once"
+  assert_eq "$(<$YUPPSSH_DOCKER_JSON)" '{"debug":true}' "restored on exit"
+}
+
+test_docker_on_rolls_back_on_restart_failure() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  : >| $SANDBOX/restart-fails
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  [[ $out == *"docker-proxy-on: docker did not restart"* ]] || fail "message: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original back"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
+  assert_eq "$(grep -c '^restart docker' $SANDBOX/systemctl.log)" 2 restarts
+}
+
+test_docker_on_validate_failure_keeps_original() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  : >| $SANDBOX/validate-fails
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  [[ $out == *"docker-proxy-on: dockerd rejects"* ]] || fail "message: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original kept"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy && ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "files left"
+  [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted: $(<$SANDBOX/systemctl.log)"
+}
+
+test_docker_on_without_json_tool_skips_cache() {
+  load_conf --no-stubs
+  stub_docker_cache
+  /bin/rm -f $STUB_BIN/python3 $STUB_BIN/jq
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_DROPIN" > '$SANDBOX'/dropin.1')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  [[ $out == *"docker cache skipped: needs python3 or jq on this host"* ]] || fail "message: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "untouched"
+  [[ $(<$SANDBOX/dropin.1) == *HTTP_PROXY=http://127.0.0.1:3129* ]] || fail "no drop-in"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+}
+
+test_docker_on_without_json_tool_creates_absent_json() {
+  load_conf --no-stubs
+  stub_docker_cache
+  /bin/rm -f $STUB_BIN/python3 $STUB_BIN/jq
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  local json=$(<$SANDBOX/snap.1)
+  assert_eq "${json//[[:space:]]/}" '{"registry-mirrors":["http://127.0.0.1:3130"]}' json
+  [[ ! -e $YUPPSSH_DOCKER_JSON ]] || fail "not removed on exit"
+}
+
+test_docker_on_without_cache_is_proxy_only() {
+  load_conf --no-stubs
+  stub_docker_cache
+  function _zc_yuppssh_zot() { return 1 }
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_DROPIN" > '$SANDBOX'/dropin.1')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "untouched"
+  [[ -s $SANDBOX/dropin.1 ]] || fail "no drop-in"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup made"
+}
+
+test_docker_exit_leaves_foreign_dropin() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  cache_session true >/dev/null
+  [[ -e $YUPPSSH_DOCKER_DROPIN ]] || fail "removed a drop-in this shell did not write"
+}
+
 # _zc_yuppssh_zot: zot's stub logs its arguments and stays up like the real
 # one; kill_zot stops the pidfile's process.
 stub_zot() {

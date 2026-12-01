@@ -34,27 +34,109 @@ for _yp_f in "$_yp_dir"/bin/*; do
     _yp_tools="$_yp_tools ${_yp_f##*/}"
 done
 
-_yp_dropin=/etc/systemd/system/docker.service.d/yuppssh-proxy.conf
+# docker pull goes through the daemon: a systemd drop-in gives it the proxy,
+# and with a cache, daemon.json lists it as a Docker Hub mirror. The original
+# daemon.json is kept next to it until docker-proxy-off (or exit) puts it
+# back; it outlives a dropped session, so the next docker-proxy-on restores
+# it first. (YUPPSSH_DOCKER_* move the files, for tests.)
+_yp_dropin=${YUPPSSH_DOCKER_DROPIN:-/etc/systemd/system/docker.service.d/yuppssh-proxy.conf}
+_yp_json=${YUPPSSH_DOCKER_JSON:-/etc/docker/daemon.json}
+_yp_backup=$_yp_json.yuppssh-proxy
+_yp_absent='yuppssh-proxy: absent'
 _yp_docker_on=0
 if command -v docker >/dev/null 2>&1; then
+    # _yp_cache_restore: put the original daemon.json back; 1 without a backup.
+    _yp_cache_restore() {
+        [ -e "$_yp_backup" ] || return 1
+        if [ "$(sudo cat "$_yp_backup")" = "$_yp_absent" ]; then
+            sudo rm -f "$_yp_json"
+        else
+            sudo cp "$_yp_backup" "$_yp_json"
+        fi && sudo rm -f "$_yp_backup"
+    }
+    # _yp_cache_merge FILE URL: FILE (absent or empty: {}) with URL first in
+    # registry-mirrors, other keys as they are. 2: no python3 or jq to do it.
+    _yp_cache_merge() {
+        local cur=
+        [ -e "$1" ] && { cur=$(sudo cat "$1") || return 1; }
+        if command -v python3 >/dev/null 2>&1; then
+            printf '%s' "$cur" | python3 -c 'import json, sys
+s = sys.stdin.read()
+d = json.loads(s) if s.strip() else {}
+if not isinstance(d, dict):
+    sys.exit("daemon.json is not a JSON object")
+u = sys.argv[1]
+d["registry-mirrors"] = [u] + [m for m in d.get("registry-mirrors", []) if m.rstrip("/") != u]
+print(json.dumps(d, indent=2))' "$2"
+        elif command -v jq >/dev/null 2>&1; then
+            [ -n "${cur//[[:space:]]/}" ] || cur='{}'
+            printf '%s' "$cur" | jq --arg u "$2" \
+                '.["registry-mirrors"] = [$u] + ((.["registry-mirrors"] // []) | map(select(rtrimstr("/") != $u)))'
+        elif [ -z "${cur//[[:space:]]/}" ]; then
+            printf '{\n  "registry-mirrors": ["%s"]\n}\n' "$2"
+        else
+            return 2
+        fi
+    }
     docker-proxy-on() {
+        # A backup here is from a session that ended without undoing it.
+        if [ -e "$_yp_backup" ]; then _yp_cache_restore || return; fi
+        local cached=0 new=$_yp_dir/daemon.json rc
+        if [ -n "$_yp_cache_port" ]; then
+            _yp_cache_merge "$_yp_json" "http://127.0.0.1:$_yp_cache_port" >"$new"
+            rc=$?
+            if [ "$rc" = 2 ]; then
+                printf '\033[1;33m[yuppssh-proxy]\033[0m docker cache skipped: needs python3 or jq on this host\n'
+            elif [ "$rc" != 0 ]; then
+                echo "docker-proxy-on: cannot add the cache to $_yp_json" >&2
+                return 1
+            elif dockerd --help 2>&1 | grep -q -- --validate &&
+                ! sudo dockerd --validate --config-file "$new" >/dev/null 2>&1; then
+                echo "docker-proxy-on: dockerd rejects $_yp_json with the cache added; left as it was" >&2
+                return 1
+            else
+                if [ -e "$_yp_json" ]; then
+                    sudo cp "$_yp_json" "$_yp_backup"
+                else
+                    printf '%s\n' "$_yp_absent" | sudo tee "$_yp_backup" >/dev/null
+                fi &&
+                    sudo mkdir -p "${_yp_json%/*}" && sudo cp "$new" "$_yp_json" ||
+                    { _yp_cache_restore; return 1; }
+                cached=1
+            fi
+        fi
         sudo mkdir -p "${_yp_dropin%/*}" &&
             printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s" "NO_PROXY=localhost,127.0.0.1"\n' \
                 "$_yp_url" "$_yp_url" | sudo tee "$_yp_dropin" >/dev/null &&
-            sudo systemctl daemon-reload && sudo systemctl restart docker || return
+            sudo systemctl daemon-reload && sudo systemctl restart docker || {
+            _yp_cache_restore
+            sudo rm -f "$_yp_dropin"
+            sudo systemctl daemon-reload
+            sudo systemctl restart docker
+            echo "docker-proxy-on: docker did not restart with the proxy; its config is back as it was" >&2
+            return 1
+        }
         _yp_docker_on=1
-        printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
+        if [ "$cached" = 1 ]; then
+            printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy, and Docker Hub pulls the cache on @ORIGIN@; docker-proxy-off (or exit) undoes it\n'
+        else
+            printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
+        fi
     }
     docker-proxy-off() {
-        if [ ! -e "$_yp_dropin" ]; then
+        if [ ! -e "$_yp_dropin" ] && [ ! -e "$_yp_backup" ]; then
             echo "docker-proxy-off: the docker daemon has no yuppssh proxy" >&2
             return 1
         fi
-        sudo rm -f "$_yp_dropin" && sudo systemctl daemon-reload && sudo systemctl restart docker || return
+        sudo rm -f "$_yp_dropin"
+        _yp_cache_restore
+        sudo systemctl daemon-reload && sudo systemctl restart docker || return
         _yp_docker_on=0
-        printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy removed\n'
+        printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy and cache removed\n'
     }
-    trap '[ "$_yp_docker_on" = 1 ] && docker-proxy-off' EXIT
+    # Undo what this shell did, and a cache left by a dropped session; a
+    # drop-in written by hand (yuppssh-share's hints) stays.
+    trap '{ [ "$_yp_docker_on" = 1 ] || [ -e "$_yp_backup" ]; } && docker-proxy-off' EXIT
     if [ -n "$_yp_cache_port" ]; then
         _yp_docker="docker-proxy-on (proxy and Docker Hub cache via @ORIGIN@; restarts docker and its containers; undone on exit)"
     else
