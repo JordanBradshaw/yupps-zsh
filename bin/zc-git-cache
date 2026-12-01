@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""zc-git-cache [--port N] [--root DIR] [--log FILE] [PREFIX...]
+zc-git-cache --map URL [PREFIX...]
+
+Read-only git smart-HTTP cache for yuppssh-proxy-shell. Serves bare mirrors
+kept under ROOT/KEY/PATH.git through `git http-backend` (protocol v0 and v2),
+cloning an upstream repo on first use and fetching it again on later
+info/refs requests (at most every 10 s). When the upstream is unreachable the
+last copy is served. Pushes (git-receive-pack) are refused with 403.
+
+PREFIX is a URL prefix as in YUPPSSH_GIT_MIRRORS (git@host:, https://host/,
+ssh://user@host/, file:///dir/); with none given the variable is read
+(space-separated). KEY is the prefix's host, `local` for file://. A client URL
+http://127.0.0.1:PORT/KEY/PATH[.git] maps to the first prefix of that host
++ PATH (+ .git when the prefix ends in : or / and PATH lacks it).
+
+--map URL prints key=, path= and upstream= for an original URL.
+--port 0 picks a free port; the server prints "listening 127.0.0.1:PORT".
+
+Environment: YUPPSSH_GIT_PORT (default 5052), YUPPSSH_GIT_CLONE_TIMEOUT (600),
+YUPPSSH_GIT_FETCH_TIMEOUT (20), YUPPSSH_GIT_FETCH_INTERVAL (10), XDG_DATA_HOME."""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlsplit
+
+FETCH_INTERVAL = float(os.environ.get("YUPPSSH_GIT_FETCH_INTERVAL", 10))
+SERVICE_RE = re.compile(
+    r"^/(?P<repo>.+?)/(?P<rest>info/refs|git-upload-pack|git-receive-pack|HEAD|objects/.*)$"
+)
+SECRET_RE = re.compile(r"(://)[^/@\s]*@")
+
+
+def redact(text):
+    return SECRET_RE.sub(r"\1***@", text)
+
+
+def last_line(text, default):
+    lines = text.strip().splitlines()
+    return redact(lines[-1]) if lines else default
+
+
+def prefix_key(prefix):
+    if prefix.startswith("file://"):
+        return "local"
+    if "://" in prefix:
+        return urlsplit(prefix).hostname
+    m = re.match(r"^(?:[^@/:]+@)?([^:/]+):", prefix)
+    return m.group(1) if m else None
+
+
+def parse_mirrors(prefixes):
+    """Return {key: [prefix, ...]} in configured order."""
+    mirrors = {}
+    for p in prefixes:
+        key = prefix_key(p)
+        if key:
+            mirrors.setdefault(key, []).append(p)
+    return mirrors
+
+
+def clean_path(path):
+    """PATH without a trailing .git, or None if unsafe."""
+    path = path.lstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if not path or "\\" in path or "\0" in path:
+        return None
+    if any(s in ("", ".", "..") for s in path.split("/")):
+        return None
+    return path
+
+
+def upstream_url(prefix, path):
+    url = prefix + path
+    if prefix.endswith((":", "/")):
+        url += ".git"
+    return url
+
+
+def map_url(mirrors, url):
+    for key, prefixes in mirrors.items():
+        for p in prefixes:
+            if url.startswith(p):
+                path = clean_path(url[len(p):])
+                if path is None:
+                    return None
+                return key, path, upstream_url(prefixes[0], path)
+    return None
+
+
+class Cache:
+    def __init__(self, root, mirrors, logfile):
+        self.root = root
+        self.mirrors = mirrors
+        self.logfile = logfile
+        self.loglock = threading.Lock()
+        self.locks = {}
+        self.fetched = {}
+        self.guard = threading.Lock()
+        self.clone_timeout = int(os.environ.get("YUPPSSH_GIT_CLONE_TIMEOUT", 600))
+        self.fetch_timeout = int(os.environ.get("YUPPSSH_GIT_FETCH_TIMEOUT", 20))
+        self.env = dict(os.environ)
+        self.env["GIT_TERMINAL_PROMPT"] = "0"
+        self.env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        out = subprocess.run(["git", "--exec-path"], capture_output=True, text=True)
+        self.backend = os.path.join(out.stdout.strip(), "git-http-backend")
+
+    def log(self, msg):
+        with self.loglock:
+            self.logfile.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), msg))
+
+    def lock(self, name):
+        with self.guard:
+            return self.locks.setdefault(name, threading.Lock())
+
+    def repo_dir(self, key, path):
+        return os.path.join(self.root, key, path + ".git")
+
+    def git(self, args, timeout):
+        return subprocess.run(
+            ["git"] + args,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def refresh(self, key, path):
+        """Make the mirror current. Returns None, or an error string when no
+        usable mirror exists."""
+        prefixes = self.mirrors.get(key)
+        if not prefixes:
+            return "unknown mirror key"
+        directory = self.repo_dir(key, path)
+        name = key + "/" + path
+        with self.lock(name):
+            if os.path.isdir(directory):
+                if time.time() - self.fetched.get(name, 0) < FETCH_INTERVAL:
+                    return None
+                try:
+                    r = self.git(
+                        ["-C", directory, "remote", "update", "--prune"],
+                        self.fetch_timeout,
+                    )
+                    ok, detail = r.returncode == 0, r.stderr
+                except subprocess.TimeoutExpired:
+                    ok, detail = False, "timeout"
+                if ok:
+                    self.fetched[name] = time.time()
+                    self.log("fetched %s" % name)
+                else:
+                    self.log(
+                        "fetch failed for %s, serving last copy: %s"
+                        % (name, last_line(detail, "unknown error"))
+                    )
+                return None
+            tmp = directory + ".tmp"
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(os.path.dirname(directory), exist_ok=True)
+            try:
+                r = self.git(
+                    ["clone", "--mirror", upstream_url(prefixes[0], path), tmp],
+                    self.clone_timeout,
+                )
+                ok, detail = r.returncode == 0, r.stderr
+            except subprocess.TimeoutExpired:
+                ok, detail = False, "clone timed out"
+            if not ok:
+                shutil.rmtree(tmp, ignore_errors=True)
+                reason = last_line(detail, "clone failed")
+                self.log("clone failed for %s: %s" % (name, reason))
+                return reason
+            os.rename(tmp, directory)
+            self.fetched[name] = time.time()
+            self.log("cloned %s" % name)
+            return None
+
+
+def make_handler(cache):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "zc-git-cache"
+
+        def log_message(self, fmt, *args):
+            cache.log("%s %s" % (self.address_string(), redact(fmt % args)))
+
+        def fail(self, code, text):
+            body = (text + "\n").encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            raw = unquote(url.path)
+            query = url.query
+            if "git-receive-pack" in raw or "git-receive-pack" in query:
+                return self.fail(403, "read-only git cache: push to the real remote")
+            m = SERVICE_RE.match(raw)
+            if not m:
+                return self.fail(404, "not found")
+            repo, rest = m.group("repo"), m.group("rest")
+            key, _, sub = repo.partition("/")
+            path = clean_path(sub)
+            if key not in cache.mirrors or path is None:
+                return self.fail(404, "not found")
+            if rest == "info/refs":
+                err = cache.refresh(key, path)
+                if err:
+                    return self.fail(502, "cannot mirror %s/%s: %s" % (key, path, err))
+            if not os.path.isdir(cache.repo_dir(key, path)):
+                return self.fail(404, "not mirrored")
+            self.cgi("/%s/%s.git/%s" % (key, path, rest), query)
+
+        do_POST = do_GET
+        do_HEAD = do_GET
+
+        def request_body(self):
+            """Yield the request body, decoding chunked transfer."""
+            if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                while True:
+                    size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                    if size == 0:
+                        while self.rfile.readline().strip():
+                            pass
+                        return
+                    yield self.rfile.read(size)
+                    self.rfile.readline()
+            else:
+                left = int(self.headers.get("Content-Length") or 0)
+                while left > 0:
+                    chunk = self.rfile.read(min(65536, left))
+                    if not chunk:
+                        return
+                    left -= len(chunk)
+                    yield chunk
+
+        def cgi(self, path_info, query):
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k in ("PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "TMPDIR")
+            }
+            env.update(
+                GATEWAY_INTERFACE="CGI/1.1",
+                REQUEST_METHOD=self.command,
+                PATH_INFO=path_info,
+                QUERY_STRING=query,
+                REMOTE_ADDR=self.client_address[0],
+                GIT_PROJECT_ROOT=cache.root,
+                GIT_HTTP_EXPORT_ALL="1",
+            )
+            for src, dst in (
+                ("Content-Type", "CONTENT_TYPE"),
+                ("Content-Encoding", "HTTP_CONTENT_ENCODING"),
+                ("Accept-Encoding", "HTTP_ACCEPT_ENCODING"),
+            ):
+                if self.headers.get(src):
+                    env[dst] = self.headers[src]
+            proto = self.headers.get("Git-Protocol")
+            if proto:
+                env["HTTP_GIT_PROTOCOL"] = env["GIT_PROTOCOL"] = proto
+            if self.headers.get("Content-Length") and "Transfer-Encoding" not in self.headers:
+                env["CONTENT_LENGTH"] = self.headers["Content-Length"]
+            proc = subprocess.Popen(
+                [cache.backend],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            def feed():
+                try:
+                    for chunk in self.request_body():
+                        proc.stdin.write(chunk)
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            feeder = threading.Thread(target=feed, daemon=True)
+            feeder.start()
+            status, headers = 200, []
+            while True:
+                line = proc.stdout.readline()
+                if not line.strip():
+                    break
+                k, _, v = line.decode("latin-1").partition(":")
+                if k.lower() == "status":
+                    status = int(v.strip().split()[0])
+                else:
+                    headers.append((k.strip(), v.strip()))
+            self.send_response(status)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                while True:
+                    chunk = proc.stdout.read1(65536)
+                    if not chunk:
+                        break
+                    if self.command != "HEAD":
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                proc.kill()
+            proc.wait()
+            feeder.join(timeout=1)
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("YUPPSSH_GIT_PORT", 5052)))
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    ap.add_argument("--root", default=os.path.join(data, "yuppssh", "git"))
+    ap.add_argument("--log", default=os.path.join(data, "yuppssh", "git-cache.log"))
+    ap.add_argument("--map")
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("prefixes", nargs="*")
+    args = ap.parse_args()
+    if args.help:
+        print(__doc__)
+        return 0
+    prefixes = args.prefixes or os.environ.get("YUPPSSH_GIT_MIRRORS", "").split()
+    mirrors = parse_mirrors(prefixes)
+    if args.map is not None:
+        r = map_url(mirrors, args.map)
+        if not r:
+            print("no mirror prefix matches", file=sys.stderr)
+            return 1
+        print("key=%s\npath=%s\nupstream=%s" % r)
+        return 0
+    if not mirrors:
+        print("zc-git-cache: no mirror prefixes (YUPPSSH_GIT_MIRRORS)", file=sys.stderr)
+        return 2
+    args.root = os.path.abspath(args.root)
+    os.makedirs(args.root, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.log)), exist_ok=True)
+    cache = Cache(args.root, mirrors, open(args.log, "a", buffering=1))
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(cache))
+    server.daemon_threads = True
+    print("listening 127.0.0.1:%d" % server.server_address[1], flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
