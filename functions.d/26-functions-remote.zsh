@@ -864,6 +864,7 @@ function yuppssh-time() {
 ##? -I, --interface IFACE  interface on HOST (default any)
 ##? -w  write a pcap file instead (- for stdout, e.g. | tshark -r -); the
 ##?     default without Wireshark or a display is HOST-DATE.pcap here
+##? -q  no "capturing" message
 ##? FILTER is a tcpdump filter, e.g. `yuppssh-pcap jetson port 8554`. This
 ##? ssh session's own packets are left out. tcpdump comes from HOST's PATH or
 ##? a zssh bundle; sudo asks for HOST's password here when it needs one.
@@ -872,8 +873,8 @@ function yuppssh-pcap() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
     local -A opts
-    local usage='usage: yuppssh-pcap [-i KEY] [-I|--interface IFACE] [-w FILE] [user@]HOST [FILTER...] [-- SSH_ARGS...]'
-    zparseopts -D -F -A opts I: -interface: i: w: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
+    local usage='usage: yuppssh-pcap [-i KEY] [-I|--interface IFACE] [-w FILE] [-q] [user@]HOST [FILTER...] [-- SSH_ARGS...]'
+    zparseopts -D -F -A opts I: -interface: i: w: q 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
     if (( ! $# )); then
         _zc_yuppssh_usage $usage
         return 2
@@ -912,7 +913,7 @@ exec "$@" sh -c "$cap" sh "$t" '${(qq)iface}' "$f" $PPID'
         read -rs "pw?[sudo] password for $host: " </dev/tty || return 1
         print -u2
     fi
-    print -u2 -r -- "yuppssh-pcap: capturing on $host ($iface${filter:+, $filter}) into ${${out:-Wireshark}/#-/stdout}; Ctrl-C stops"
+    (( ${+opts[-q]} )) || print -u2 -r -- "yuppssh-pcap: capturing on $host ($iface${filter:+, $filter}) into ${${out:-Wireshark}/#-/stdout}; Ctrl-C stops"
     if [[ -z $out ]]; then
         print -r -- $pw | command ssh "${ssh_args[@]}" $host "sh -c ${(qq)remote}" |
             command wireshark -k -i - >/dev/null 2>&1
@@ -1255,4 +1256,68 @@ function _zc_yuppssh_ros_buffer_hint() {
     print -r -- "  large messages (images, point clouds) from $1 arrive slowly here: the UDP receive buffer is $(( def / 1024 )) KB (the alias above handles it). Elsewhere:"
     print -r -- "    export FASTRTPS_DEFAULT_PROFILES_FILE=${(q)_zc_remote_ros}/fastdds-big-buffers.xml   (docker: -v it and -e it)"
     print -r -- "    sudo sysctl -w net.core.rmem_max=8388608 net.core.rmem_default=8388608   (until reboot)"
+}
+
+##? yuppssh-video [-i KEY] [-p PORT] [-I IFACE] [--record FILE] [user@]HOST [SSH_ARGS...] - watch an MPEG-TS over UDP video stream that HOST sends (to anywhere), here
+##? -i KEY  ssh identity file (other ssh options go after HOST)
+##? -p  UDP port of the stream (default $YUPPSSH_VIDEO_PORT, else 5004)
+##? -I  interface on HOST to capture on (default any)
+##? --record FILE  save the stream (MPEG-TS, e.g. flight.ts) instead of playing it
+##? The stream is copied with tcpdump on HOST as it leaves, so its receivers
+##? still get it and nothing on HOST changes. The player is ffplay, mpv or
+##? gst-launch-1.0 (the first found), or $YUPPSSH_VIDEO_PLAYER (it reads the
+##? stream on stdin). Closing the player or Ctrl-C stops it, tcpdump included.
+##? Nothing shows until HOST sends: its camera and output link must be up.
+function yuppssh-video() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local -A opts
+    local usage='usage: yuppssh-video [-i KEY] [-p PORT] [-I IFACE] [--record FILE] [user@]HOST [SSH_ARGS...]'
+    zparseopts -D -F -A opts i: p: I: -record: 2>/dev/null || { _zc_yuppssh_usage $usage; return 2 }
+    local port=${opts[-p]:-${YUPPSSH_VIDEO_PORT:-5004}} rec=${opts[--record]#=}
+    if [[ $port != <1-65535> ]] || (( ! $# )); then
+        _zc_yuppssh_usage $usage
+        return 2
+    fi
+    local host=$1
+    shift
+    if (( ! ${+commands[python3]} )); then
+        print -u2 "yuppssh-video: python3 not found (it unpacks the captured packets)"
+        return 127
+    fi
+    local -a player
+    if [[ -z $rec ]]; then
+        if [[ -n $YUPPSSH_VIDEO_PLAYER ]]; then
+            player=(${(z)YUPPSSH_VIDEO_PLAYER})
+        elif (( ${+commands[ffplay]} )); then
+            # fatal: joining mid-stream, the decoder complains until the
+            # first keyframe.
+            player=(ffplay -hide_banner -loglevel fatal -fflags nobuffer -flags low_delay
+                -framedrop -window_title "$host:$port" -i -)
+        elif (( ${+commands[mpv]} )); then
+            player=(mpv --really-quiet --no-cache --untimed --profile=low-latency
+                --title="$host:$port" -)
+        elif (( ${+commands[gst-launch-1.0]} )); then
+            player=(gst-launch-1.0 -q fdsrc fd=0 ! tsparse ! decodebin ! videoconvert
+                ! autovideosink sync=false)
+        else
+            print -u2 "yuppssh-video: no player (ffplay, mpv or gst-launch-1.0); --record saves it instead"
+            return 127
+        fi
+    fi
+    local -a pcap=(-q -w - -I ${opts[-I]:-any})
+    (( ${+opts[-i]} )) && pcap+=(-i ${opts[-i]})
+    # Fragments too: a datagram bigger than the link's MTU only has the UDP
+    # header (and the port) in its first fragment.
+    local filter="udp and (dst port $port or (ip[6:2] & 0x1fff != 0))"
+    print -u2 -r -- "yuppssh-video: UDP to port $port on $host${rec:+ into $rec}; Ctrl-C stops (nothing shows until $host sends)"
+    # tcpdump's own start-up lines aren't news here; its errors are.
+    if [[ -n $rec ]]; then
+        yuppssh-pcap $pcap $host $filter -- "$@" 2> >(command grep -vE '^tcpdump: (listening on|data link type)' >&2) |
+            command python3 $_zc_remote_bin/zc-udp-payload $port >| $rec
+        print -u2 -r -- "yuppssh-video: wrote $rec"
+    else
+        yuppssh-pcap $pcap $host $filter -- "$@" 2> >(command grep -vE '^tcpdump: (listening on|data link type)' >&2) |
+            command python3 $_zc_remote_bin/zc-udp-payload $port | command $player
+    fi
 }

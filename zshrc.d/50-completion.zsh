@@ -278,6 +278,16 @@ function _zc_yuppssh_ros() {
     '*:ssh argument:_files'
 }
 
+function _zc_yuppssh_video() {
+  _arguments -S \
+    '-i[ssh identity file]:key file:_files' \
+    '-p[UDP port of the stream]:port' \
+    '-I[interface on the host (default any)]:interface' \
+    '--record=[save the stream instead of playing it]:file:_files' \
+    '1:host:_ssh_hosts' \
+    '*:ssh argument:_files'
+}
+
 # yuppssh COMMAND: the yuppssh-* functions, then COMMAND's own completion.
 function _zc_yuppssh() {
   if (( CURRENT == 2 )); then
@@ -328,6 +338,7 @@ function _zc_completion_setup() {
   compdef _zc_yuppssh_pcap yuppssh-pcap
   compdef _zc_yuppssh_mount yuppssh-mount
   compdef _zc_yuppssh_ros yuppssh-ros
+  compdef _zc_yuppssh_video yuppssh-video
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

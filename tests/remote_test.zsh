@@ -567,7 +567,7 @@ test_yuppssh_help_lists_helpers_and_their_notes() {
   load_conf
   local out=$(yuppssh --help)
   local name
-  for name in code gui vpn browser share proxy-shell port time pcap mount ros; do
+  for name in code gui vpn browser share proxy-shell port time pcap mount ros video; do
     [[ $out == *$'\n'"  $name "* ]] || fail "$name not listed: $out"
   done
   [[ $out == *'--xpra-keep  xpra session'* ]] || fail "no yuppssh-gui notes"
@@ -613,7 +613,7 @@ test_yuppssh_unknown_subcommand() {
 test_helpers_show_their_notes_on_help() {
   load_conf
   local name
-  for name in code gui vpn browser share proxy-shell port time pcap mount ros; do
+  for name in code gui vpn browser share proxy-shell port time pcap mount ros video; do
     [[ $(yuppssh-$name --help) == "yuppssh-$name "*' - '* ]] || fail "$name --help: $(yuppssh-$name --help)"
   done
   [[ ! -e $SANDBOX/sshuttle.log ]] || fail "ran sshuttle"
@@ -1710,6 +1710,97 @@ test_ros_failures() {
   stub_cmd uname 'echo riscv64'
   err=$(yuppssh-ros box 2>&1)
   [[ $err == *"no bridge build for riscv64"* ]] || fail "arch: $err"
+}
+
+# zc-udp-payload: a pcap made here; PCAP_LINK picks the link type.
+# Datagrams: "a" to 5004 three times (bridge and two ports; the bridge's copy
+# with no UDP checksum yet), "skip" to 9999, a 3000-byte one to 5004 in two
+# fragments (second first), then "z".
+make_pcap() {
+  PCAP_LINK=${1:-276} /usr/bin/python3 - <<'PY'
+import os, struct, sys
+link = int(os.environ["PCAP_LINK"])
+out = [struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, link)]
+def frame(ip):
+    if link == 276:
+        return struct.pack("!HHIHBB8s", 0x0800, 0, 2, 1, 4, 6, b"\0" * 8) + ip
+    if link == 1:  # Ethernet with a VLAN tag
+        return b"\0" * 12 + struct.pack("!HHH", 0x8100, 5, 0x0800) + ip
+    return ip
+def ipv4(ident, payload, frag=0, more=False):
+    flags = (0x2000 if more else 0) | (frag // 8)
+    return struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload), ident, flags, 64, 17, 0,
+                       bytes([192, 168, 55, 1]), bytes([239, 1, 2, 3])) + payload
+def udp(port, data, csum=0x1234):
+    return struct.pack("!HHHH", 40000, port, 8 + len(data), csum) + data
+def rec(f):
+    out.append(struct.pack("<IIII", 0, 0, len(f), len(f)) + f)
+a = udp(5004, b"a")
+rec(frame(ipv4(1, udp(5004, b"a", csum=0))))
+rec(frame(ipv4(1, a)))
+rec(frame(ipv4(1, a)))
+rec(frame(ipv4(2, udp(9999, b"skip"))))
+big = udp(5004, b"B" * 3000)
+rec(frame(ipv4(3, big[1480:], frag=1480)))
+rec(frame(ipv4(3, big[:1480], more=True)))
+rec(frame(ipv4(4, udp(5004, b"z"))))
+sys.stdout.buffer.write(b"".join(out))
+PY
+}
+
+test_udp_payload_dedups_reassembles_and_filters() {
+  local l
+  for l in 276 1 101; do
+    assert_eq "$(make_pcap $l | /usr/bin/python3 $REPO_DIR/bin/zc-udp-payload 5004)" "a${(l:3000::B:)}z" "link $l"
+  done
+}
+
+test_udp_payload_rejects_non_pcap() {
+  local err=$(print -r -- "this is not a capture file at all" | /usr/bin/python3 $REPO_DIR/bin/zc-udp-payload 5004 2>&1)
+  [[ $err == *"not a pcap stream"* ]] || fail "err: $err"
+}
+
+# yuppssh-video: yuppssh-pcap is replaced by a function that logs its
+# arguments and prints the test pcap; the player reads it.
+stub_video() {
+  function yuppssh-pcap() { print -r -- "$*" >| $SANDBOX/pcap.args; make_pcap }
+  /bin/ln -sf /usr/bin/python3 $STUB_BIN/python3
+  stub_cmd grep 'exec /usr/bin/grep "$@"'
+  stub_cmd ffplay 'echo "$*" > '$SANDBOX'/player.args; /bin/cat > '$SANDBOX'/played'
+  rehash
+}
+
+test_video_plays_the_stream() {
+  load_conf --no-stubs
+  stub_video
+  yuppssh-video -i /k -p 5004 me@box -J j 2>$SANDBOX/err || fail "failed: $(<$SANDBOX/err)"
+  assert_eq "$(<$SANDBOX/pcap.args)" \
+    "-q -w - -I any -i /k me@box udp and (dst port 5004 or (ip[6:2] & 0x1fff != 0)) -- -J j" pcap
+  assert_eq "$(<$SANDBOX/played)" "a${(l:3000::B:)}z" stream
+  [[ $(<$SANDBOX/player.args) == *"-window_title me@box:5004 -i -" ]] || fail "player: $(<$SANDBOX/player.args)"
+  [[ $(<$SANDBOX/err) == "yuppssh-video: UDP to port 5004 on me@box; Ctrl-C stops"* ]] || fail "msg: $(<$SANDBOX/err)"
+}
+
+test_video_records_and_default_port() {
+  load_conf --no-stubs
+  stub_video
+  YUPPSSH_VIDEO_PORT=5004 yuppssh-video -I eth0 --record $SANDBOX/out.ts box 2>/dev/null || fail failed
+  assert_eq "$(<$SANDBOX/out.ts)" "a${(l:3000::B:)}z" recorded
+  [[ $(<$SANDBOX/pcap.args) == "-q -w - -I eth0 box udp and (dst port 5004 "* ]] || fail "pcap: $(<$SANDBOX/pcap.args)"
+  [[ ! -e $SANDBOX/played ]] || fail "played while recording"
+}
+
+test_video_player_override_and_missing() {
+  load_conf --no-stubs
+  stub_video
+  stub_cmd myplayer '/bin/cat > '$SANDBOX'/mine'
+  YUPPSSH_VIDEO_PLAYER='myplayer --x' yuppssh-video -p 5004 box 2>/dev/null
+  assert_eq "$(<$SANDBOX/mine)" "a${(l:3000::B:)}z" override
+  /bin/rm $STUB_BIN/ffplay
+  rehash
+  yuppssh-video box 2>/dev/null; assert_eq $? 127 "no player"
+  yuppssh-video -p x box 2>/dev/null; assert_eq $? 2 "bad port"
+  yuppssh-video 2>/dev/null; assert_eq $? 2 "no host"
 }
 
 test_zc_docker_ssh_runs_command_in_container() {
