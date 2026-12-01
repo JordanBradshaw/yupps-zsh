@@ -1854,7 +1854,7 @@ test_tool_build_fails_leaves_nothing() {
   _zc_yuppssh_tool make aarch64 2>/dev/null
   assert_eq $? 1 status
   assert_eq "$REPLY" 'the make build failed' reason
-  [[ -z $(print $SANDBOX/cache/aarch64/*(N)) ]] || fail "left: $(print $SANDBOX/cache/aarch64/*)"
+  [[ -z $(print $SANDBOX/cache/aarch64/*(DN)) ]] || fail "left: $(print $SANDBOX/cache/aarch64/*(DN))"
 }
 
 test_tool_unsupported_arch() {
@@ -1863,7 +1863,19 @@ test_tool_unsupported_arch() {
   _zc_yuppssh_tool make mips 2>/dev/null
   assert_eq $? 1 status
   assert_eq "$REPLY" 'no static build for mips' reason
-  [[ -z $(print $SANDBOX/cache/mips/*(N)) ]] || fail "left files"
+  [[ -z $(print $SANDBOX/cache/mips/*(DN)) ]] || fail "left files"
+}
+
+# A recipe killed by a signal after writing OUT leaves no staging file. A real
+# SIGINT to the function's shell would also abort this test runner, so the
+# recipe kills itself instead; the always block covers both paths.
+test_tool_killed_recipe_leaves_nothing() {
+  load_conf --no-stubs
+  stub_recipe make 'echo partial > "$2"; kill -TERM $$'
+  _zc_yuppssh_tool make aarch64 2>/dev/null
+  assert_eq $? 1 status
+  assert_eq "$REPLY" 'the make build failed' reason
+  [[ -z $(print $SANDBOX/cache/aarch64/*(DN)) ]] || fail "left: $(print $SANDBOX/cache/aarch64/*(DN))"
 }
 
 test_tool_no_deploy() {

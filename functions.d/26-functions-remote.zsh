@@ -586,22 +586,25 @@ function _zc_yuppssh_tool() {
     zf_mkdir -p -- $dir || { REPLY="the $name build failed"; return 1 }
     local tmp=$dir/.$file.$$.$RANDOM
     print -u2 "yuppssh-proxy-shell: building $name for $arch with $deploy (the first build takes minutes)"
-    # stdout goes to the terminal's stderr; the recipe's stderr is shown and kept.
-    command $deploy/portable/static/$name.sh $arch $tmp 2>&1 >&2 | while IFS= read -r line; do
-        print -ru2 -- $line
-        log+=$line$'\n'
-    done
-    if (( pipestatus[1] == 0 )) && [[ -s $tmp ]] && zf_mv -f -- $tmp $dir/$file; then
-        REPLY=$dir/$file
-        return 0
-    fi
-    zf_rm -f -- $tmp
-    if [[ $log == *"no static build for $arch"* ]]; then
-        REPLY="no static build for $arch"
-    else
-        REPLY="the $name build failed"
-    fi
-    return 1
+    {
+        # stdout goes to the terminal's stderr; the recipe's stderr is shown and kept.
+        command $deploy/portable/static/$name.sh $arch $tmp 2>&1 >&2 | while IFS= read -r line; do
+            print -ru2 -- $line
+            log+=$line$'\n'
+        done
+        if (( pipestatus[1] == 0 )) && [[ -s $tmp ]] && zf_mv -f -- $tmp $dir/$file; then
+            REPLY=$dir/$file
+            return 0
+        fi
+        if [[ $log == *"no static build for $arch"* ]]; then
+            REPLY="no static build for $arch"
+        else
+            REPLY="the $name build failed"
+        fi
+        return 1
+    } always {
+        zf_rm -f -- $tmp
+    }
 }
 
 ##? _zc_yuppssh_zot NAME - start zot (a Docker Hub cache, see _zc_yuppssh_zot_config) unless it is running; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
