@@ -9,8 +9,10 @@ export http_proxy=$_yp_url https_proxy=$_yp_url HTTP_PROXY=$_yp_url HTTPS_PROXY=
 export all_proxy=socks5h://127.0.0.1:$_yp_port ALL_PROXY=socks5h://127.0.0.1:$_yp_port
 export no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1
 export YUPPSSH_PROXY=$_yp_url
-# The port of the Docker Hub cache on @ORIGIN@, forwarded here; empty without one.
-_yp_cache_port=@CACHE@
+# The private registries cached on @ORIGIN@ (host names) and the port of that
+# cache here, forwarded; both empty without one.
+_yp_registries="@REGISTRIES@"
+_yp_reg_port=@REGPORT@
 
 # git over ssh: OpenBSD nc speaks SOCKS5 (-X 5); socat SOCKS4A.
 if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -- '-X proto'; then
@@ -38,16 +40,21 @@ for _yp_f in "$_yp_dir"/bin/*; do
     _yp_tools="$_yp_tools ${_yp_f##*/}"
 done
 
-# docker pull goes through the daemon: a systemd drop-in gives it the proxy,
-# and with a cache, daemon.json lists it as a Docker Hub mirror. The original
-# daemon.json is kept next to it until docker-proxy-off (or exit) puts it
-# back; it outlives a dropped session, so the next docker-proxy-on restores
-# it first. (YUPPSSH_DOCKER_* move the files, for tests.)
+# docker pull goes through the daemon: a systemd drop-in gives it the proxy.
+# An older yuppssh-proxy-shell also listed a cache in daemon.json, keeping the
+# original next to it; a backup left by a dropped session is put back by the
+# next docker-proxy-on/off. (YUPPSSH_DOCKER_* move the files, for tests.)
 _yp_dropin=${YUPPSSH_DOCKER_DROPIN:-/etc/systemd/system/docker.service.d/yuppssh-proxy.conf}
 _yp_json=${YUPPSSH_DOCKER_JSON:-/etc/docker/daemon.json}
 _yp_backup=$_yp_json.yuppssh-proxy
 _yp_absent='yuppssh-proxy: absent'
+_yp_hosts=${YUPPSSH_HOSTS_FILE:-/etc/hosts}
+_yp_certs=${YUPPSSH_DOCKER_CERTS:-/etc/docker/certs.d}
+_yp_regpid=${YUPPSSH_REGISTRY_PIDFILE:-/run/yuppssh-proxy-registry.pid}
 _yp_docker_on=0
+_yp_reg_on=0
+_yp_reg_kept=
+_yp_reg_madedir=0
 if command -v docker >/dev/null 2>&1; then
     # _yp_json_put SRC: replace daemon.json with SRC (mode and owner kept from
     # SRC with -p), through a temp file so a failed copy never leaves half a file.
@@ -55,9 +62,10 @@ if command -v docker >/dev/null 2>&1; then
         local tmp=$_yp_json.yuppssh-new
         sudo cp ${2:-} "$1" "$tmp" && sudo mv "$tmp" "$_yp_json" || { sudo rm -f "$tmp"; return 1; }
     }
-    # _yp_cache_restore: put the original daemon.json back and drop the backup.
+    # _yp_json_restore: put the original daemon.json back and drop the backup
+    # (one an older session left).
     # 1: no backup; 2: it failed, and the backup is kept for another try.
-    _yp_cache_restore() {
+    _yp_json_restore() {
         [ -e "$_yp_backup" ] || return 1
         if [ "$(sudo cat "$_yp_backup")" = "$_yp_absent" ]; then
             sudo rm -f "$_yp_json"
@@ -67,89 +75,116 @@ if command -v docker >/dev/null 2>&1; then
         echo "could not put back $_yp_json from $_yp_backup" >&2
         return 2
     }
-    # _yp_cache_backup: keep daemon.json (or that there was none) as the
-    # backup; written whole or not at all.
-    _yp_cache_backup() {
-        local tmp=$_yp_backup.tmp
-        sudo mkdir -p "${_yp_json%/*}" &&
-            if [ -e "$_yp_json" ]; then
-                sudo cp -p "$_yp_json" "$tmp"
-            else
-                printf '%s\n' "$_yp_absent" | sudo tee "$tmp" >/dev/null
-            fi && sudo mv "$tmp" "$_yp_backup" && return 0
-        sudo rm -f "$tmp"
-        return 1
-    }
-    # _yp_cache_merge FILE URL: FILE (absent or empty: {}) with URL first in
-    # registry-mirrors, other keys as they are. 2: no python3 or jq to do it.
-    _yp_cache_merge() {
-        local cur=
-        [ -e "$1" ] && { cur=$(sudo cat "$1") || return 1; }
-        if command -v python3 >/dev/null 2>&1; then
-            printf '%s' "$cur" | python3 -c 'import json, sys
-s = sys.stdin.read()
-d = json.loads(s) if s.strip() else {}
-if not isinstance(d, dict):
-    sys.exit("daemon.json is not a JSON object")
-u = sys.argv[1]
-d["registry-mirrors"] = [u] + [m for m in d.get("registry-mirrors", []) if m.rstrip("/") != u]
-print(json.dumps(d, indent=2))' "$2"
-        elif command -v jq >/dev/null 2>&1; then
-            [ -n "${cur//[[:space:]]/}" ] || cur='{}'
-            printf '%s' "$cur" | jq --arg u "$2" \
-                '.["registry-mirrors"] = [$u] + ((.["registry-mirrors"] // []) | map(select(rtrimstr("/") != $u)))'
-        elif [ -z "${cur//[[:space:]]/}" ]; then
-            printf '{\n  "registry-mirrors": ["%s"]\n}\n' "$2"
-        else
-            return 2
+    # The private registry cache: dockerd trusts the CA for each name, /etc/hosts
+    # sends the names to 127.0.0.1, and socat takes port 443 there to the
+    # cache's forwarded port. _yp_reg_clean undoes it, also what a dropped
+    # session left (marked "yuppssh-proxy"). 1: something could not be undone.
+    _yp_reg_clean() {
+        local f d pid rc=0 tmp
+        if [ -e "$_yp_hosts" ] && grep -q '# yuppssh-proxy$' "$_yp_hosts"; then
+            tmp=$_yp_hosts.yuppssh-new
+            if sudo cp -p "$_yp_hosts" "$tmp" &&
+                sed '/# yuppssh-proxy$/d' "$_yp_hosts" | sudo tee "$tmp" >/dev/null &&
+                sudo mv "$tmp" "$_yp_hosts"; then :; else
+                sudo rm -f "$tmp"
+                echo "could not take the yuppssh-proxy lines out of $_yp_hosts" >&2
+                rc=1
+            fi
         fi
+        if [ -e "$_yp_regpid" ]; then
+            pid=$(sudo cat "$_yp_regpid" 2>/dev/null)
+            case $pid in
+                '' | *[!0-9]*) ;;
+                *) [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = socat ] && sudo kill "$pid" 2>/dev/null ;;
+            esac
+            sudo rm -f "$_yp_regpid" || rc=1
+        fi
+        for f in "$_yp_certs"/*/yuppssh-proxy.crt; do
+            [ -e "$f" ] || continue
+            d=${f%/*}
+            sudo rm -f "$f" || { rc=1; continue; }
+            case " $_yp_reg_kept " in *" $d "*) ;; *) sudo rmdir "$d" 2>/dev/null ;; esac
+        done
+        if [ "$_yp_reg_madedir" = 1 ] && sudo rmdir "$_yp_certs" 2>/dev/null; then _yp_reg_madedir=0; fi
+        return $rc
+    }
+    # _yp_reg_up: set the registry cache up; on a failure undo what was done
+    # and say why (1). 2: it is not wanted here.
+    _yp_reg_up() {
+        local h tmp why
+        [ -n "$_yp_registries" ] && [ -n "$_yp_reg_port" ] || return 2
+        if ! command -v socat >/dev/null 2>&1; then
+            printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: needs socat on this host\n'
+            return 1
+        fi
+        [ -r "$_yp_dir/registry-ca.crt" ] || { printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: no CA in the session\n'; return 1; }
+        _yp_reg_kept=
+        why="could not set up $_yp_certs"
+        if [ ! -d "$_yp_certs" ]; then
+            sudo mkdir -p "$_yp_certs" && _yp_reg_madedir=1 || { printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$why"; return 1; }
+        fi
+        for h in $_yp_registries; do
+            [ -d "$_yp_certs/$h" ] && _yp_reg_kept="$_yp_reg_kept $_yp_certs/$h"
+            { sudo mkdir -p "$_yp_certs/$h" && sudo cp "$_yp_dir/registry-ca.crt" "$_yp_certs/$h/yuppssh-proxy.crt"; } || {
+                _yp_reg_clean
+                printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$why"
+                return 1
+            }
+        done
+        tmp=$_yp_hosts.yuppssh-new
+        why="could not add the names to $_yp_hosts"
+        if sudo cp -p "$_yp_hosts" "$tmp" &&
+            { [ -z "$(tail -c1 "$_yp_hosts")" ] || echo | sudo tee -a "$tmp" >/dev/null; } &&
+            printf '127.0.0.1 %s # yuppssh-proxy\n' "$_yp_registries" | sudo tee -a "$tmp" >/dev/null &&
+            sudo mv "$tmp" "$_yp_hosts"; then
+            why=
+        else
+            sudo rm -f "$tmp"
+        fi
+        if [ -z "$why" ]; then
+            sudo sh -c 'socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:"$1" </dev/null >/dev/null 2>&1 &
+echo $! >"$2"' sh "$_yp_reg_port" "$_yp_regpid"
+            sleep 1
+            if [ "$(cat "/proc/$(sudo cat "$_yp_regpid" 2>/dev/null)/comm" 2>/dev/null)" != socat ]; then
+                why="socat could not listen on 127.0.0.1:443 (in use?)"
+            fi
+        fi
+        if [ -n "$why" ]; then
+            _yp_reg_clean
+            printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$why"
+            return 1
+        fi
+        return 0
     }
     docker-proxy-on() {
-        local stale=0 cached=0 new=$_yp_dir/daemon.json rc
+        local stale=0 regs=0 noproxy=localhost,127.0.0.1
         # A backup here is from a session that ended without undoing it: put
         # its daemon.json back and drop its drop-in (its tunnel is gone).
         if [ -e "$_yp_backup" ]; then
-            _yp_cache_restore || { echo "docker-proxy-on: left as it was" >&2; return 1; }
+            _yp_json_restore || { echo "docker-proxy-on: left as it was" >&2; return 1; }
             sudo rm -f "$_yp_dropin"
             stale=1
         fi
+        _yp_reg_clean || { echo "docker-proxy-on: left as it was" >&2; return 1; }
         # On a failure after that, restart docker off the dropped session's config.
         _yp_on_failed() {
             echo "docker-proxy-on: $1" >&2
             [ "$stale" = 1 ] && sudo systemctl daemon-reload && sudo systemctl restart docker
             return 1
         }
-        if [ -n "$_yp_cache_port" ]; then
-            _yp_cache_merge "$_yp_json" "http://127.0.0.1:$_yp_cache_port" >"$new"
-            rc=$?
-            if [ "$rc" = 2 ]; then
-                printf '\033[1;33m[yuppssh-proxy]\033[0m docker cache skipped: needs python3 or jq on this host\n'
-            elif [ "$rc" != 0 ]; then
-                _yp_on_failed "cannot add the cache to $_yp_json"
-                return 1
-            elif dockerd --help 2>&1 | grep -q -- --validate &&
-                ! sudo dockerd --validate --config-file "$new" >/dev/null 2>&1; then
-                _yp_on_failed "dockerd rejects $_yp_json with the cache added; left as it was"
-                return 1
-            elif ! _yp_cache_backup; then
-                _yp_on_failed "could not back up $_yp_json; left as it was"
-                return 1
-            elif ! _yp_json_put "$new"; then
-                _yp_cache_restore
-                _yp_on_failed "could not write $_yp_json"
-                return 1
-            else
-                cached=1
-            fi
+        if _yp_reg_up; then
+            regs=1 noproxy=$noproxy,${_yp_registries// /,}
+            _yp_reg_on=1
         fi
         if ! { sudo mkdir -p "${_yp_dropin%/*}" &&
-            printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s" "NO_PROXY=localhost,127.0.0.1"\n' \
-                "$_yp_url" "$_yp_url" | sudo tee "$_yp_dropin" >/dev/null &&
+            printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s" "NO_PROXY=%s"\n' \
+                "$_yp_url" "$_yp_url" "$noproxy" | sudo tee "$_yp_dropin" >/dev/null &&
             sudo systemctl daemon-reload && sudo systemctl restart docker; }; then
             # Back to how it was; if even that fails, exit tries again.
             _yp_docker_on=1
             sudo rm -f "$_yp_dropin" || return 1
-            _yp_cache_restore
+            _yp_reg_clean && _yp_reg_on=0
+            _yp_json_restore
             [ "$?" = 2 ] && return 1
             sudo systemctl daemon-reload && sudo systemctl restart docker || {
                 echo "docker-proxy-on: docker did not restart, also with its config back as it was" >&2
@@ -160,16 +195,13 @@ print(json.dumps(d, indent=2))' "$2"
             return 1
         fi
         _yp_docker_on=1
-        if [ "$cached" = 1 ]; then
-            printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy, and Docker Hub pulls the cache on @ORIGIN@; docker-proxy-off (or exit) undoes it\n'
-        else
-            printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
-        fi
+        printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
+        [ "$regs" = 1 ] && printf '  registry cache: %s pull from the cache on @ORIGIN@ (names point at 127.0.0.1 until docker-proxy-off)\n' "$_yp_registries"
         printf '  private registry login (this session only): %s\n' \
             "printf '%s' \"\$TOKEN\" | docker login <registry>.azurecr.io -u <token-name> --password-stdin"
     }
     docker-proxy-off() {
-        if [ ! -e "$_yp_dropin" ] && [ ! -e "$_yp_backup" ]; then
+        if [ ! -e "$_yp_dropin" ] && [ ! -e "$_yp_backup" ] && [ "$_yp_reg_on" != 1 ]; then
             echo "docker-proxy-off: the docker daemon has no yuppssh proxy" >&2
             return 1
         fi
@@ -179,23 +211,24 @@ print(json.dumps(d, indent=2))' "$2"
             echo "docker-proxy-off: could not remove $_yp_dropin" >&2
             return 1
         fi
-        _yp_cache_restore
+        if ! _yp_reg_clean; then
+            echo "docker-proxy-off: could not remove the registry cache's files; docker left running as it is" >&2
+            return 1
+        fi
+        _yp_reg_on=0
+        _yp_json_restore
         if [ "$?" = 2 ]; then
             echo "docker-proxy-off: could not put back $_yp_json; docker left running as it is" >&2
             return 1
         fi
         sudo systemctl daemon-reload && sudo systemctl restart docker || return
         _yp_docker_on=0
-        printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy and cache removed\n'
+        printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy removed\n'
     }
     # Undo what this shell did. A backup from another session is left alone:
     # that session may still be up; the next docker-proxy-on recovers it.
     trap '[ "$_yp_docker_on" = 1 ] && docker-proxy-off' EXIT
-    if [ -n "$_yp_cache_port" ]; then
-        _yp_docker="docker-proxy-on (proxy and Docker Hub cache via @ORIGIN@; restarts docker and its containers; undone on exit)"
-    else
-        _yp_docker="docker-proxy-on (restarts docker and its containers; undone on exit)"
-    fi
+    _yp_docker="docker-proxy-on (restarts docker and its containers; undone on exit)"
     _yp_has_docker=1
 else
     _yp_docker="no docker here"
@@ -209,11 +242,8 @@ yuppssh-proxy() {
     printf '  docker pull: %s\n' "$_yp_docker"
     [ -n "$_yp_shipped" ] && printf '  shipped: %s (this session only)\n' "$_yp_shipped"
     if [ -n "$_yp_has_docker" ]; then
-        if [ -n "$_yp_cache_port" ]; then
-            printf '  docker cache: Docker Hub via zot on @ORIGIN@ (127.0.0.1:%s)\n' "$_yp_cache_port"
-        else
-            printf '  docker cache: off (no zot on @ORIGIN@)\n'
-        fi
+        [ -n "$_yp_registries" ] && [ -n "$_yp_reg_port" ] &&
+            printf '  registry cache: %s via zot on @ORIGIN@ (127.0.0.1:%s; docker-proxy-on sets it up)\n' "$_yp_registries" "$_yp_reg_port"
         printf '  docker logins: this session only (kept in its temp dir, gone on exit)\n'
     fi
     _yp_clock

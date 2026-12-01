@@ -24,7 +24,7 @@ load_conf() {
   for t in "$@"; do
     stub_cmd $t "printf '%s\n' $t \"\$@\""
   done
-  unset WAYLAND_DISPLAY DISPLAY
+  unset WAYLAND_DISPLAY DISPLAY YUPPSSH_REGISTRIES YUPPSSH_GIT_MIRRORS
   export XDG_RUNTIME_DIR=$SANDBOX
   rehash
   source $CONF
@@ -756,11 +756,10 @@ test_proxy_shell_ssh_args_and_gost() {
   load_conf --no-stubs
   stub_proxy_shell
   : >| $SANDBOX/ssh-skip
-  function _zc_yuppssh_zot() { REPLY=5050 }
   SSH_STATUS=3 yuppssh-proxy-shell me@box -J jump >/dev/null
   assert_eq $? 3 "ssh's status"
   assert_eq "$(<$SANDBOX/ssh.log)" \
-    "-A -t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -R 127.0.0.1:3130:127.0.0.1:5050 -J jump me@box" ssh
+    "-A -t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -J jump me@box" ssh
   assert_eq "$(<$SANDBOX/gost.log)" "-L auto://127.0.0.1:3129" gost
   [[ ! -e $SANDBOX/yuppssh-proxy-shell-3129.pid ]] || fail "pidfile left"
 }
@@ -817,7 +816,6 @@ stub_ship_tools() {
       REPLY=$d/git.tar.gz
     fi
   }
-  function _zc_yuppssh_zot() { return 1 }
 }
 
 ssh_calls() { print ${#${(f)"$(<$SANDBOX/ssh-all.log)"}} }
@@ -891,7 +889,6 @@ test_proxy_shell_build_fails_still_starts() {
   stub_proxy_shell
   /bin/rm -f $STUB_BIN/make
   function _zc_yuppssh_tool() { REPLY='the make build failed'; return 1 }
-  function _zc_yuppssh_zot() { return 1 }
   local out err
   out=$(print -l exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
   err=$(<$SANDBOX/err)
@@ -1051,77 +1048,21 @@ test_proxy_shell_usage_and_missing_gost() {
   yuppssh-proxy-shell box 2>/dev/null; assert_eq $? 127 "no gost"
 }
 
-test_proxy_shell_without_zot_has_one_forward() {
-  load_conf --no-stubs
-  stub_proxy_shell
-  stub_cmd docker 'echo "docker $*"'
-  function _zc_yuppssh_zot() { return 1 }
-  local out=$(print exit | yuppssh-proxy-shell box 2>&1)
-  local args=$(<$SANDBOX/ssh.log)
-  [[ $args == *"-R 127.0.0.1:3129:127.0.0.1:3129 box" ]] || fail "args: $args"
-  [[ $out == *"docker cache: off (no zot on "* ]] || fail "banner: $out"
-  [[ $out == *"docker pull: docker-proxy-on (restarts docker"* ]] || fail "docker line: $out"
-}
-
-test_proxy_shell_port_moves_cache_port() {
-  load_conf --no-stubs
-  stub_proxy_shell
-  : >| $SANDBOX/ssh-skip
-  function _zc_yuppssh_zot() { REPLY=5050 }
-  yuppssh-proxy-shell -p 4000 box >/dev/null
-  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 -R 127.0.0.1:4001:127.0.0.1:5050 box" ]] || fail "args: $(<$SANDBOX/ssh.log)"
-}
-
-test_proxy_shell_top_port_has_no_cache() {
-  load_conf --no-stubs
-  stub_proxy_shell
-  : >| $SANDBOX/ssh-skip
-  function _zc_yuppssh_zot() { REPLY=5050 }
-  yuppssh-proxy-shell -p 65535 box >/dev/null
-  [[ $(<$SANDBOX/ssh.log) != *5050* ]] || fail "args: $(<$SANDBOX/ssh.log)"
-}
-
-test_proxy_shell_docker_banner_mentions_cache() {
-  load_conf --no-stubs
-  stub_proxy_shell
-  stub_cmd docker 'echo "docker $*"'
-  function _zc_yuppssh_zot() { REPLY=5050 }
-  local out=$(print -l 'docker pull x' exit | yuppssh-proxy-shell box 2>&1)
-  [[ $out == *"docker pull: docker-proxy-on (proxy and Docker Hub cache via"* ]] || fail "banner: $out"
-  [[ $out == *"docker cache: Docker Hub via zot on "*" (127.0.0.1:3130)"* ]] || fail "cache line: $out"
-  [[ $out == *"[yuppssh-proxy] docker via nothing: the daemon pulls; run docker-proxy-on first"* ]] || fail "note: $out"
-}
-
-# docker-proxy-on/off with the cache: daemon.json and the drop-in live in the
-# sandbox; systemctl's stub logs its arguments and, while
-# $SANDBOX/restart-fails exists, fails one `restart` (and removes the file);
-# dockerd's stub has --validate and fails it while $SANDBOX/validate-fails exists.
+# docker-proxy-on/off: daemon.json and the drop-in live in the sandbox;
+# systemctl's stub logs its arguments and, while $SANDBOX/restart-fails
+# exists, fails one `restart` (and removes the file).
 stub_docker_cache() {
   stub_proxy_shell
   stub_cmd docker 'echo "docker $*"'
   stub_cmd systemctl 'echo "$*" >> '$SANDBOX'/systemctl.log
 case "$*" in restart*) [ -e '$SANDBOX'/restart-fails ] && { /bin/rm -f '$SANDBOX'/restart-fails; exit 1; } ;; esac
 exit 0'
-  stub_cmd dockerd 'case "$*" in --help) echo "  --validate   Validate daemon configuration and exit" ;;
-*--validate*) [ ! -e '$SANDBOX'/validate-fails ] ;; esac'
   local t
-  for t in cp mv tee python3 jq; do
+  for t in cp mv tee; do
     [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
   done
   /bin/mkdir -p $SANDBOX/etc
   export YUPPSSH_DOCKER_JSON=$SANDBOX/etc/daemon.json YUPPSSH_DOCKER_DROPIN=$SANDBOX/etc/dropin.conf
-  function _zc_yuppssh_zot() { REPLY=5050 }
-}
-
-# json_mirrors FILE: FILE's registry-mirrors and its other keys, as
-# "m1,m2|key1,key2"; the test is skipped without python3.
-json_mirrors() {
-  /usr/bin/python3 -c 'import json,sys
-d=json.load(open(sys.argv[1]))
-print(",".join(d.get("registry-mirrors",[]))+"|"+",".join(sorted(k for k in d if k!="registry-mirrors")))' $1
-}
-need_python3() {
-  [[ -x /usr/bin/python3 ]] || { print -u2 "    (skipped: no python3 to read JSON)"; exit 0 }
 }
 
 # Run COMMANDS in a proxy shell on box, snapshotting daemon.json after each
@@ -1140,127 +1081,92 @@ cache_session() {
 test_docker_on_shows_registry_login() {
   load_conf --no-stubs
   stub_docker_cache
-  function _zc_yuppssh_zot() { return 1 }
   local out=$(cache_session docker-proxy-on)
   [[ $out == *rc1=0* ]] || fail "status: $out"
   [[ $out == *"private registry login (this session only): printf '%s' \"\$TOKEN\" | docker login <registry>.azurecr.io -u <token-name> --password-stdin"* ]] || fail "hint: $out"
 }
 
-test_docker_on_creates_json_when_absent() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_JSON.yuppssh-proxy" > '$SANDBOX'/backup.1' docker-proxy-off)
-  [[ $out == *rc1=0* && $out == *rc3=0* ]] || fail "status: $out"
-  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130|" "mirrors"
-  assert_eq "$(<$SANDBOX/backup.1)" "yuppssh-proxy: absent" backup
-  [[ ! -e $SANDBOX/snap.3 && ! -e $YUPPSSH_DOCKER_JSON ]] || fail "daemon.json left"
-  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
-  assert_eq "$(grep -c '^restart docker' $SANDBOX/systemctl.log)" 2 "one restart each for on and off"
-}
-
-test_docker_on_merges_and_off_restores_exactly() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  print -r -- '{"log-driver":"local","registry-mirrors":["https://m.example"]}' >| $YUPPSSH_DOCKER_JSON
-  /bin/cp $YUPPSSH_DOCKER_JSON $SANDBOX/orig.json
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=0* ]] || fail "status: $out"
-  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130,https://m.example|log-driver" merged
-  /usr/bin/cmp -s $YUPPSSH_DOCKER_JSON $SANDBOX/orig.json || fail "not restored: $(<$YUPPSSH_DOCKER_JSON)"
-  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
-  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
-}
-
-test_docker_on_merges_with_jq() {
-  need_python3
-  [[ -x /usr/bin/jq ]] || { print -u2 "    (skipped: no jq)"; return 0 }
-  load_conf --no-stubs
-  stub_docker_cache
-  /bin/rm -f $STUB_BIN/python3
-  print -r -- '{"debug":true,"registry-mirrors":["https://m.example","http://127.0.0.1:3130/"]}' >| $YUPPSSH_DOCKER_JSON
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=0* ]] || fail "status: $out"
-  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130,https://m.example|debug" merged
-}
-
-test_docker_on_recovers_stale_backup() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
-  print -r -- '{"debug":true,"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
-  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_JSON.yuppssh-proxy" > '$SANDBOX'/backup.2')
-  [[ $out == *rc1=0* ]] || fail "status: $out"
-  assert_eq "$(<$SANDBOX/backup.2)" '{"debug":true}' "backup is the original"
-  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130|debug" "mirror once"
-  assert_eq "$(<$YUPPSSH_DOCKER_JSON)" '{"debug":true}' "restored on exit"
-}
-
-test_docker_on_rolls_back_on_restart_failure() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
-  : >| $SANDBOX/restart-fails
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=1* ]] || fail "status: $out"
-  [[ $out == *"docker-proxy-on: docker did not restart"* ]] || fail "message: $out"
-  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original back"
-  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
-  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
-  assert_eq "$(grep -c '^restart docker' $SANDBOX/systemctl.log)" 2 restarts
-}
-
-test_docker_on_validate_failure_keeps_original() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
-  : >| $SANDBOX/validate-fails
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=1* ]] || fail "status: $out"
-  [[ $out == *"docker-proxy-on: dockerd rejects"* ]] || fail "message: $out"
-  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original kept"
-  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy && ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "files left"
-  [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted: $(<$SANDBOX/systemctl.log)"
-}
-
-test_docker_on_without_json_tool_skips_cache() {
-  load_conf --no-stubs
-  stub_docker_cache
-  /bin/rm -f $STUB_BIN/python3 $STUB_BIN/jq
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
-  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_DROPIN" > '$SANDBOX'/dropin.1')
-  [[ $out == *rc1=0* ]] || fail "status: $out"
-  [[ $out == *"docker cache skipped: needs python3 or jq on this host"* ]] || fail "message: $out"
-  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "untouched"
-  [[ $(<$SANDBOX/dropin.1) == *HTTP_PROXY=http://127.0.0.1:3129* ]] || fail "no drop-in"
-  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
-}
-
-test_docker_on_without_json_tool_creates_absent_json() {
-  load_conf --no-stubs
-  stub_docker_cache
-  /bin/rm -f $STUB_BIN/python3 $STUB_BIN/jq
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=0* ]] || fail "status: $out"
-  local json=$(<$SANDBOX/snap.1)
-  assert_eq "${json//[[:space:]]/}" '{"registry-mirrors":["http://127.0.0.1:3130"]}' json
-  [[ ! -e $YUPPSSH_DOCKER_JSON ]] || fail "not removed on exit"
-}
-
 test_docker_on_without_cache_is_proxy_only() {
   load_conf --no-stubs
   stub_docker_cache
-  function _zc_yuppssh_zot() { return 1 }
   print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
   local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_DROPIN" > '$SANDBOX'/dropin.1')
   [[ $out == *rc1=0* ]] || fail "status: $out"
   assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "untouched"
   [[ -s $SANDBOX/dropin.1 ]] || fail "no drop-in"
   [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup made"
+}
+
+# daemon.json: an older session's cache entry is gone with its backup; this
+# version never touches daemon.json itself.
+test_docker_on_leaves_daemon_json_alone() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on 'cat "$YUPPSSH_DOCKER_DROPIN" > '$SANDBOX'/dropin.1')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "untouched"
+  [[ -s $SANDBOX/dropin.1 ]] || fail "no drop-in"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup made"
+  [[ $out != *"Docker Hub"* && $out != *"python3"* ]] || fail "old cache text: $out"
+}
+
+test_docker_on_recovers_stale_backup() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"debug":true,"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  print -r -- '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original back"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+}
+
+test_docker_on_recovers_stale_absent_backup() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- 'yuppssh-proxy: absent' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  [[ ! -e $SANDBOX/snap.1 && ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "not removed"
+}
+
+test_docker_off_recovers_stale_backup() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(print -l 'docker-proxy-off; echo rc=$?' 'cat $YUPPSSH_DOCKER_JSON > '$SANDBOX'/json.off' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *rc=0* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/json.off)" '{"debug":true}' "restored"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+}
+
+test_docker_on_rolls_back_on_restart_failure() {
+  load_conf --no-stubs
+  stub_docker_cache
+  : >| $SANDBOX/restart-fails
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  [[ $out == *"docker-proxy-on: docker did not restart"* ]] || fail "message: $out"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
+  assert_eq "$(grep -c '^restart docker' $SANDBOX/systemctl.log)" 2 restarts
+}
+
+test_docker_on_stale_then_failure_resets_docker() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"debug":true,"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  print -r -- '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  : >| $SANDBOX/restart-fails
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original back"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "stale drop-in left"
+  [[ $(<$SANDBOX/systemctl.log) == *"restart docker"* ]] || fail "docker not restarted off the stale config"
 }
 
 test_docker_exit_leaves_foreign_dropin() {
@@ -1273,39 +1179,6 @@ test_docker_exit_leaves_foreign_dropin() {
 
 # stub_cp_fails PATTERN: cp, while $SANDBOX/cp-fails exists, fails once on a
 # target matching PATTERN after writing part of it (a full disk).
-stub_cp_fails() {
-  stub_cmd cp 'for a; do last=$a; done
-case "$last" in '"$1"') [ -e '$SANDBOX'/cp-fails ] && { /bin/rm -f '$SANDBOX'/cp-fails; printf partial > "$last"; exit 1; } ;; esac
-exec /usr/bin/cp "$@"'
-}
-
-test_docker_on_backup_failure_keeps_original() {
-  load_conf --no-stubs
-  stub_docker_cache
-  stub_cp_fails '*.yuppssh-proxy*'
-  : >| $SANDBOX/cp-fails
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=1* ]] || fail "status: $out"
-  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original kept"
-  [[ -z $(print $SANDBOX/etc/*yuppssh-proxy*(N)) ]] || fail "backup files left: $(print $SANDBOX/etc/*)"
-  [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted: $(<$SANDBOX/systemctl.log)"
-}
-
-test_docker_off_reports_restore_failure() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  stub_cp_fails '*daemon.json*'
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
-  local out=$(cache_session docker-proxy-on ": > $SANDBOX/cp-fails" docker-proxy-off)
-  [[ $out == *rc3=1* ]] || fail "status: $out"
-  [[ $out == *"docker-proxy-off: could not put back"* ]] || fail "message: $out"
-  [[ ${out%%rc3=*} != *"proxy and cache removed"* ]] || fail "claimed success: $out"
-  assert_eq "$(<$YUPPSSH_DOCKER_JSON)" '{"debug":true}' "restored by exit"
-  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
-}
-
 test_docker_exit_leaves_other_sessions_backup() {
   load_conf --no-stubs
   stub_docker_cache
@@ -1315,127 +1188,6 @@ test_docker_exit_leaves_other_sessions_backup() {
   assert_eq "$(<$YUPPSSH_DOCKER_JSON)" '{"registry-mirrors":["http://127.0.0.1:3130"]}' "other session's config"
   [[ -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup removed"
   [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted: $(<$SANDBOX/systemctl.log)"
-}
-
-test_docker_on_creates_etc_docker() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  export YUPPSSH_DOCKER_JSON=$SANDBOX/etc/docker/daemon.json
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=0* ]] || fail "status: $out"
-  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130|" mirrors
-  [[ ! -e $YUPPSSH_DOCKER_JSON && ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "left files"
-}
-
-test_docker_on_stale_then_failure_resets_docker() {
-  need_python3
-  load_conf --no-stubs
-  stub_docker_cache
-  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
-  print -r -- '{"debug":true,"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
-  print -r -- '[Service]' >| $YUPPSSH_DOCKER_DROPIN
-  : >| $SANDBOX/validate-fails
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=1* ]] || fail "status: $out"
-  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original back"
-  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "stale drop-in left"
-  [[ $(<$SANDBOX/systemctl.log) == *"restart docker"* ]] || fail "docker not restarted off the stale config"
-}
-
-# _zc_yuppssh_zot: zot's stub logs its arguments and stays up like the real
-# one; kill_zot stops the pidfile's process.
-stub_zot() {
-  stub_cmd zot 'echo "$*" > '$SANDBOX'/zot.log; exec /bin/sleep 30'
-  export XDG_DATA_HOME=$SANDBOX/data
-}
-kill_zot() {
-  local p
-  { p=$(<$SANDBOX/yuppssh-zot.pid) } 2>/dev/null && kill $p 2>/dev/null
-  true
-}
-
-test_zot_config_has_cache_settings() {
-  load_conf --no-stubs
-  local out=$(_zc_yuppssh_zot_config /d 5050)
-  out=${out//[[:space:]]/}
-  [[ $out == *'"compat":["docker2s2"]'* ]] || fail "compat: $out"
-  [[ $out == *'"onDemand":true'* ]] || fail "onDemand: $out"
-  [[ $out == *'"tlsVerify":true'* ]] || fail "tlsVerify: $out"
-  [[ $out == *'"urls":["https://registry-1.docker.io"]'* ]] || fail "upstream: $out"
-  [[ $out == *'"address":"127.0.0.1"'* ]] || fail "address: $out"
-  [[ $out == *'"port":"5050"'* ]] || fail "port: $out"
-  [[ $out == *'"rootDirectory":"/d/zot"'* ]] || fail "storage: $out"
-  [[ $out == *'"output":"/d/zot.log"'* ]] || fail "log: $out"
-  [[ $out != *preserveDigest* ]] || fail "preserveDigest: $out"
-}
-
-test_zot_starts_and_writes_pidfile() {
-  load_conf --no-stubs
-  stub_zot
-  _zc_yuppssh_zot yuppssh-proxy-shell
-  assert_eq $? 0 status
-  assert_eq "$REPLY" 5050 port
-  assert_eq "$(<$SANDBOX/zot.log)" "serve $SANDBOX/data/yuppssh/zot.json" args
-  [[ -d $SANDBOX/data/yuppssh/zot ]] || fail "no storage dir"
-  local pid=$(<$SANDBOX/yuppssh-zot.pid)
-  kill -0 $pid 2>/dev/null || fail "pid $pid not running"
-  kill_zot
-  assert_eq "$(<$SANDBOX/yuppssh-zot.port)" 5050 "port file"
-}
-
-test_zot_reuses_running() {
-  load_conf --no-stubs
-  stub_zot
-  stub_cmd zot ': > '$SANDBOX'/zot-ran'
-  /bin/sleep 30 &!
-  print $! >| $SANDBOX/yuppssh-zot.pid
-  _zc_yuppssh_zot yuppssh-proxy-shell
-  assert_eq $? 0 status
-  assert_eq "$REPLY" 5050 port
-  kill_zot
-  [[ ! -e $SANDBOX/zot-ran ]] || fail "started a second zot"
-}
-
-test_zot_reuse_reports_running_port() {
-  load_conf --no-stubs
-  stub_zot
-  /bin/sleep 30 &!
-  print $! >| $SANDBOX/yuppssh-zot.pid
-  print 5050 >| $SANDBOX/yuppssh-zot.port
-  YUPPSSH_ZOT_PORT=6000 _zc_yuppssh_zot yuppssh-proxy-shell
-  kill_zot
-  assert_eq "$REPLY" 5050 "the running zot's port"
-}
-
-test_zot_port_env() {
-  load_conf --no-stubs
-  stub_zot
-  YUPPSSH_ZOT_PORT=6000 _zc_yuppssh_zot yuppssh-proxy-shell
-  kill_zot
-  assert_eq "$REPLY" 6000 port
-  local conf=$(<$SANDBOX/data/yuppssh/zot.json)
-  [[ ${conf//[[:space:]]/} == *'"port":"6000"'* ]] || fail "config port"
-}
-
-test_zot_missing_is_not_fatal() {
-  load_conf --no-stubs
-  export XDG_DATA_HOME=$SANDBOX/data
-  local err
-  err=$(_zc_yuppssh_zot yuppssh-proxy-shell 2>&1)
-  assert_eq $? 1 status
-  [[ $err == *'yuppssh-proxy-shell: zot not found'*'cache off'* ]] || fail "err: [$err]"
-}
-
-test_zot_start_failure_is_not_fatal() {
-  load_conf --no-stubs
-  stub_zot
-  stub_cmd zot 'exit 1'
-  local err
-  err=$(_zc_yuppssh_zot yuppssh-proxy-shell 2>&1)
-  assert_eq $? 1 status
-  [[ $err == *'yuppssh-proxy-shell: zot failed'*'cache off'* ]] || fail "err: [$err]"
-  [[ ! -e $SANDBOX/yuppssh-zot.pid ]] || fail "pidfile left"
 }
 
 # yuppssh-port: ssh's stub logs its arguments; `-O check` succeeds once
@@ -2126,6 +1878,339 @@ test_zc_docker_ssh_usage() {
   load_conf
   $REPO_DIR/bin/zc-docker-ssh 'xpra _proxy' 2>/dev/null
   assert_eq $? 2
+}
+
+# Private registry cache. The laptop side runs the real openssl and jq; zot,
+# socat, sudo and the docker credential helpers are stubs.
+stub_registry_tools() {
+  local t
+  for t in openssl jq wc; do
+    /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
+  done
+  stub_cmd zot 'echo "$*" >> '$SANDBOX'/zot.log; exec /bin/sleep 30'
+  export XDG_DATA_HOME=$SANDBOX/data DOCKER_CONFIG=$SANDBOX/docker
+  export XDG_RUNTIME_DIR=$SANDBOX
+  /bin/mkdir -p $DOCKER_CONFIG
+  unset YUPPSSH_REGISTRY_PORT
+  rehash
+}
+kill_registry() {
+  local p
+  { p=$(<$SANDBOX/yuppssh-registry.pid) } 2>/dev/null && kill $p 2>/dev/null
+  true
+}
+
+test_registry_config_is_tls_cache_in_list_order() {
+  load_conf --no-stubs
+  local out=$(_zc_yuppssh_registry_config /d 5443 a.example.io b.example.io)
+  out=${out//[[:space:]]/}
+  [[ $out == *'"address":"127.0.0.1"'*'"port":"5443"'* ]] || fail "listen: $out"
+  [[ $out == *'"compat":["docker2s2"]'* ]] || fail "compat: $out"
+  [[ $out == *'"tls":{"cert":"/d/server.crt","key":"/d/server.key"}'* ]] || fail "tls: $out"
+  [[ $out == *'"rootDirectory":"/d/zot"'* ]] || fail "storage: $out"
+  [[ $out == *'"credentialsFile":"/d/credentials.json"'* ]] || fail "credentialsFile: $out"
+  [[ $out == *'"registries":[{"urls":["https://a.example.io"],"onDemand":true,"tlsVerify":true},{"urls":["https://b.example.io"],"onDemand":true,"tlsVerify":true}]'* ]] || fail "registries: $out"
+  [[ $out == *'"sync":{"enable":true'* ]] || fail "sync: $out"
+  print -r -- $out | /usr/bin/jq -e . >/dev/null 2>&1 || fail "not JSON: $out"
+}
+
+test_registry_ca_made_once_and_cert_follows_hosts() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local base=$SANDBOX/data/yuppssh
+  _zc_yuppssh_registry_ca $base a.example.io b.example.io
+  assert_eq "$? $REPLY" "0 1" "first"
+  assert_eq "$(/usr/bin/stat -c %a $base/ca/ca.key)" 600 "ca key mode"
+  assert_eq "$(/usr/bin/stat -c %a $base/registry/server.key)" 600 "server key mode"
+  local ca=$(<$base/ca/ca.crt) sum=$(/usr/bin/cksum <$base/registry/server.crt)
+  local text=$(/usr/bin/openssl x509 -in $base/registry/server.crt -noout -text)
+  [[ $text == *"DNS:a.example.io, DNS:b.example.io"* ]] || fail "SANs: $text"
+  /usr/bin/openssl verify -CAfile $base/ca/ca.crt $base/registry/server.crt >/dev/null || fail "cert not signed by the CA"
+  _zc_yuppssh_registry_ca $base a.example.io b.example.io
+  assert_eq "$? $REPLY" "0 0" "same hosts"
+  assert_eq "$(/usr/bin/cksum <$base/registry/server.crt)" $sum "cert kept"
+  _zc_yuppssh_registry_ca $base a.example.io c.example.io
+  assert_eq "$? $REPLY" "0 1" "new hosts"
+  assert_eq "$(<$base/ca/ca.crt)" $ca "same CA"
+  text=$(/usr/bin/openssl x509 -in $base/registry/server.crt -noout -text)
+  [[ $text == *"DNS:c.example.io"* && $text != *b.example.io* ]] || fail "SANs after: $text"
+}
+
+test_registry_ca_leaves_umask() {
+  load_conf --no-stubs
+  stub_registry_tools
+  umask 022
+  _zc_yuppssh_registry_ca $SANDBOX/data/yuppssh a.example.io
+  assert_eq "$(umask)" 022 "umask after ca"
+  _zc_yuppssh_registry_creds t $SANDBOX/data/yuppssh/registry a.example.io 2>/dev/null
+  assert_eq "$(umask)" 022 "umask after creds"
+}
+
+# docker_config JSON: the laptop's docker config for the credentials tests.
+docker_config() { print -r -- $1 >| $DOCKER_CONFIG/config.json }
+creds_json() { /usr/bin/jq -cS . $SANDBOX/data/yuppssh/registry/credentials.json }
+
+test_registry_creds_from_cred_helpers_and_store() {
+  load_conf --no-stubs
+  stub_registry_tools
+  stub_cmd docker-credential-acr 'read h; echo "{\"ServerURL\":\"$h\",\"Username\":\"acr-user\",\"Secret\":\"acr-secret\"}"'
+  stub_cmd docker-credential-store 'read h; echo "{\"ServerURL\":\"$h\",\"Username\":\"store-user\",\"Secret\":\"store-secret\"}"'
+  docker_config '{"credHelpers":{"a.example.io":"acr"},"credsStore":"store"}'
+  _zc_yuppssh_registry_creds t $SANDBOX/data/yuppssh/registry a.example.io b.example.io
+  assert_eq $? 0 status
+  assert_eq "$REPLY" 1 changed
+  assert_eq "$(creds_json)" '{"a.example.io":{"password":"acr-secret","username":"acr-user"},"b.example.io":{"password":"store-secret","username":"store-user"}}'
+  assert_eq "$(/usr/bin/stat -c %a $SANDBOX/data/yuppssh/registry/credentials.json)" 600 mode
+  _zc_yuppssh_registry_creds t $SANDBOX/data/yuppssh/registry a.example.io b.example.io
+  assert_eq "$REPLY" 0 "unchanged"
+}
+
+test_registry_creds_from_auths() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local tok=$(print -rn -- 'u1:p:w\d' | /usr/bin/base64 -w0) idauth=$(print -rn -- 'me:ignored' | /usr/bin/base64 -w0)
+  docker_config '{"auths":{"a.example.io":{"auth":"'$tok'"},"b.example.io":{"identitytoken":"refresh-tok"},"https://c.example.io":{"identitytoken":"t2","auth":"'$idauth'"}}}'
+  _zc_yuppssh_registry_creds t $SANDBOX/data/yuppssh/registry a.example.io b.example.io c.example.io
+  assert_eq "$(creds_json)" '{"a.example.io":{"password":"p:w\\d","username":"u1"},"b.example.io":{"password":"refresh-tok","username":"00000000-0000-0000-0000-000000000000"},"c.example.io":{"password":"t2","username":"me"}}'
+}
+
+test_registry_creds_none_warns_without_secrets() {
+  load_conf --no-stubs
+  stub_registry_tools
+  docker_config '{"auths":{"b.example.io":{"auth":"'$(print -rn -- 'u:topsecret' | /usr/bin/base64 -w0)'"}}}'
+  local err
+  err=$(_zc_yuppssh_registry_creds t $SANDBOX/data/yuppssh/registry a.example.io b.example.io 2>&1 >/dev/null)
+  [[ $err == *"t: no credentials for a.example.io"*"anonymously"*"docker login a.example.io"*"az acr login -n NAME"* ]] || fail "warning: $err"
+  [[ $err != *b.example.io* && $err != *topsecret* ]] || fail "noise: $err"
+  assert_eq "$(creds_json)" '{"b.example.io":{"password":"topsecret","username":"u"}}'
+  /bin/rm -f $DOCKER_CONFIG/config.json
+  _zc_yuppssh_registry_creds t $SANDBOX/data/yuppssh/registry a.example.io 2>/dev/null
+  assert_eq "$(creds_json)" '{}' "no config"
+}
+
+test_registry_starts_zot_and_restarts_on_change() {
+  load_conf --no-stubs
+  stub_registry_tools
+  docker_config '{"auths":{"a.example.io":{"auth":"'$(print -rn -- 'u:p1' | /usr/bin/base64 -w0)'"}}}'
+  YUPPSSH_REGISTRIES="a.example.io" _zc_yuppssh_registry yuppssh-proxy-shell 2>/dev/null
+  assert_eq "$? $REPLY" "0 5443" "start"
+  local pid1=$(<$SANDBOX/yuppssh-registry.pid)
+  assert_eq "$(<$SANDBOX/zot.log)" "serve $SANDBOX/data/yuppssh/registry/zot.json" args
+  assert_eq "$(<$SANDBOX/yuppssh-registry.port)" 5443 "port file"
+  local conf=$(<$SANDBOX/data/yuppssh/registry/zot.json)
+  [[ ${conf//[[:space:]]/} == *'"port":"5443"'* ]] || fail "conf"
+  YUPPSSH_REGISTRIES="a.example.io" _zc_yuppssh_registry yuppssh-proxy-shell 2>/dev/null
+  assert_eq "$(<$SANDBOX/yuppssh-registry.pid)" $pid1 "unchanged: same zot"
+  assert_eq "$(wc -l <$SANDBOX/zot.log)" 1 "unchanged: not restarted"
+  docker_config '{"auths":{"a.example.io":{"auth":"'$(print -rn -- 'u:p2' | /usr/bin/base64 -w0)'"}}}'
+  YUPPSSH_REGISTRIES="a.example.io" _zc_yuppssh_registry yuppssh-proxy-shell 2>/dev/null
+  local pid2=$(<$SANDBOX/yuppssh-registry.pid)
+  [[ $pid2 != $pid1 ]] || fail "credentials changed: not restarted"
+  kill -0 $pid1 2>/dev/null && fail "old zot still running"
+  YUPPSSH_REGISTRIES="a.example.io b.example.io" _zc_yuppssh_registry yuppssh-proxy-shell 2>/dev/null
+  assert_eq "$(wc -l <$SANDBOX/zot.log)" 3 "hosts changed: restarted"
+  YUPPSSH_REGISTRY_PORT=6443 YUPPSSH_REGISTRIES="a.example.io b.example.io" _zc_yuppssh_registry yuppssh-proxy-shell 2>/dev/null
+  assert_eq "$REPLY" 6443 "port change"
+  assert_eq "$(wc -l <$SANDBOX/zot.log)" 4 "port changed: restarted"
+  kill_registry
+}
+
+test_registry_unusable_is_not_fatal() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local err
+  YUPPSSH_REGISTRIES= _zc_yuppssh_registry n 2>&1; assert_eq $? 1 "unset"
+  err=$(YUPPSSH_REGISTRIES="bad_host" _zc_yuppssh_registry n 2>&1)
+  [[ $err == *"n: YUPPSSH_REGISTRIES: bad_host is not a host name; registry cache off"* ]] || fail "name: $err"
+  err=$(YUPPSSH_REGISTRY_PORT=x YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>&1)
+  [[ $err == *"n: YUPPSSH_REGISTRY_PORT=x is not a port; registry cache off"* ]] || fail "port: $err"
+  /bin/rm -f $STUB_BIN/zot
+  err=$(YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>&1)
+  [[ $err == *"n: zot not found"*"registry cache off"* ]] || fail "zot: $err"
+  stub_cmd zot 'exit 1'
+  err=$(YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>&1)
+  assert_eq $? 1 status
+  [[ $err == *"n: the registry cache's zot failed to listen on 127.0.0.1:5443"*"registry cache off"* ]] || fail "start: $err"
+  [[ ! -e $SANDBOX/yuppssh-registry.pid ]] || fail "pidfile left"
+  /bin/rm -f $STUB_BIN/openssl
+  err=$(YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>&1)
+  [[ $err == *"n: openssl not found; registry cache off"* ]] || fail "openssl: $err"
+}
+
+# A proxy shell with the registry cache: the laptop side is a function; the
+# CA is a fake PEM. HOST's hosts file, certs.d and pidfile live in the sandbox.
+stub_registry_host() {
+  stub_docker_cache
+  local t
+  for t in rmdir tail kill sleep tr sort cksum find base64 wc; do
+    [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
+  done
+  stub_cmd socat 'echo "$*" > '$SANDBOX'/socat.log
+while :; do /bin/sleep 1; done'
+  /bin/mkdir -p $SANDBOX/data/yuppssh/ca
+  print -r -- 'FAKE CA PEM' >| $SANDBOX/data/yuppssh/ca/ca.crt
+  export XDG_DATA_HOME=$SANDBOX/data
+  export YUPPSSH_HOSTS_FILE=$SANDBOX/etc/hosts YUPPSSH_DOCKER_CERTS=$SANDBOX/etc/certs.d
+  export YUPPSSH_REGISTRY_PIDFILE=$SANDBOX/etc/registry.pid
+  export YUPPSSH_REGISTRIES="registry.example.io other.example.io"
+  print -r -- $'127.0.0.1 localhost\n10.0.0.2 box' >| $YUPPSSH_HOSTS_FILE
+  function _zc_yuppssh_registry() { REPLY=5443 }
+}
+# Everything the registry part touches, for before/after comparisons.
+reg_state() {
+  print -r -- "hosts:$(/usr/bin/cksum <$YUPPSSH_HOSTS_FILE)"
+  print -r -- "certs:$(/usr/bin/find $YUPPSSH_DOCKER_CERTS 2>&1 | /usr/bin/sort | tr '\n' ' ')"
+  print -r -- "pid:$([[ -e $YUPPSSH_REGISTRY_PIDFILE ]] && echo present)"
+}
+
+test_registry_proxy_shell_forwards_and_ships_ca() {
+  load_conf --no-stubs
+  stub_registry_host
+  local out=$(print -l 'echo "CA=$(cat $_yp_dir/registry-ca.crt)"' 'echo "REGS=$_yp_registries PORT=$_yp_reg_port"' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"CA=FAKE CA PEM"* ]] || fail "CA: $out"
+  [[ $out == *"REGS=registry.example.io other.example.io PORT=4001"* ]] || fail "vars: $out"
+  [[ $out == *"registry cache: registry.example.io other.example.io via zot on "*"(127.0.0.1:4001;"* ]] || fail "banner: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 -R 127.0.0.1:4001:127.0.0.1:5443 box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+test_registry_proxy_shell_unset_changes_nothing() {
+  load_conf --no-stubs
+  stub_registry_host
+  unset YUPPSSH_REGISTRIES
+  function _zc_yuppssh_registry() { fail "started the registry cache" }
+  local out=$(print -l 'echo "CA=$(ls $_yp_dir)"' 'echo "REGS=[$_yp_registries] PORT=[$_yp_reg_port]"' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"REGS=[] PORT=[]"* && $out != *registry-ca* && $out != *"registry cache"* ]] || fail "output: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+test_registry_proxy_shell_port_too_high_warns() {
+  load_conf --no-stubs
+  stub_registry_host
+  local out=$(print -l exit | yuppssh-proxy-shell -p 65535 box 2>&1)
+  [[ $out == *"yuppssh-proxy-shell: PORT+1 is not a port; registry cache off"* ]] || fail "warning: $out"
+  [[ $(<$SANDBOX/ssh.log) != *"-R 127.0.0.1:65536"* ]] || fail "forward"
+}
+
+test_registry_proxy_shell_failure_still_opens_shell() {
+  load_conf --no-stubs
+  stub_registry_host
+  function _zc_yuppssh_registry() { return 1 }
+  local out=$(print -l 'echo "PORT=[$_yp_reg_port]"' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"PORT=[]"* ]] || fail "shell: $out"
+  [[ $(<$SANDBOX/ssh.log) != *4001* ]] || fail "forwarded anyway"
+}
+
+test_registry_on_and_off_leave_host_as_before() {
+  load_conf --no-stubs
+  stub_registry_host
+  /bin/mkdir -p $YUPPSSH_DOCKER_CERTS/other.example.io
+  print -r -- keep >| $YUPPSSH_DOCKER_CERTS/other.example.io/mine.crt
+  local before=$(reg_state)
+  local out=$(cache_session docker-proxy-on \
+    'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on; cp $YUPPSSH_DOCKER_CERTS/registry.example.io/yuppssh-proxy.crt '$SANDBOX'/crt.on; cp $YUPPSSH_REGISTRY_PIDFILE '$SANDBOX'/pid.on; cat $YUPPSSH_DOCKER_DROPIN > '$SANDBOX'/dropin.on' \
+    docker-proxy-off)
+  [[ $out == *rc1=0* && $out == *rc3=0* ]] || fail "status: $out"
+  [[ $out == *"registry cache: registry.example.io other.example.io pull from the cache"* ]] || fail "message: $out"
+  assert_eq "$(<$SANDBOX/hosts.on)" $'127.0.0.1 localhost\n10.0.0.2 box\n127.0.0.1 registry.example.io other.example.io # yuppssh-proxy' hosts
+  assert_eq "$(<$SANDBOX/crt.on)" "FAKE CA PEM" crt
+  assert_eq "$(<$SANDBOX/socat.log)" "TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:3130" socat
+  [[ $(<$SANDBOX/dropin.on) == *'"NO_PROXY=localhost,127.0.0.1,registry.example.io,other.example.io"'* ]] || fail "NO_PROXY: $(<$SANDBOX/dropin.on)"
+  local pid=$(<$SANDBOX/pid.on)
+  kill -0 $pid 2>/dev/null && { kill $pid; fail "socat still running after off" }
+  assert_eq "$(reg_state)" "$before" "state restored"
+  [[ -e $YUPPSSH_DOCKER_CERTS/other.example.io/mine.crt ]] || fail "user's cert removed"
+}
+
+test_registry_exit_undoes_it() {
+  load_conf --no-stubs
+  stub_registry_host
+  local before=$(reg_state)
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(reg_state)" "$before" "state after exit"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
+}
+
+test_registry_on_recovers_stale_state() {
+  load_conf --no-stubs
+  stub_registry_host
+  local before=$(reg_state)
+  # What a dropped session leaves: hosts line, certs, and a running socat.
+  print -r -- '127.0.0.1 registry.example.io # yuppssh-proxy' >> $YUPPSSH_HOSTS_FILE
+  /bin/mkdir -p $YUPPSSH_DOCKER_CERTS/registry.example.io $YUPPSSH_DOCKER_CERTS/mine.example.io
+  print old >| $YUPPSSH_DOCKER_CERTS/registry.example.io/yuppssh-proxy.crt
+  print keep >| $YUPPSSH_DOCKER_CERTS/mine.example.io/yuppssh-proxy.crt
+  print keep >| $YUPPSSH_DOCKER_CERTS/mine.example.io/other.crt
+  $STUB_BIN/socat old &!
+  local stale=$!
+  print -r -- $stale >| $YUPPSSH_REGISTRY_PIDFILE
+  /bin/sleep 0.3
+  local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on; echo "STALE=$(cat $YUPPSSH_REGISTRY_PIDFILE)"; ls $YUPPSSH_DOCKER_CERTS/mine.example.io > '$SANDBOX'/mine.on')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(grep -c yuppssh-proxy $SANDBOX/hosts.on)" 1 "one hosts line"
+  [[ $out == *"STALE=$stale"* ]] && fail "pidfile not replaced"
+  /bin/sleep 0.2
+  kill -0 $stale 2>/dev/null && { kill $stale; fail "stale socat still running" }
+  assert_eq "$(<$SANDBOX/mine.on)" "other.crt" "stale removal touches only our file name"
+  assert_eq "$(grep -c yuppssh-proxy $YUPPSSH_HOSTS_FILE)" 0 "hosts clean after exit"
+  [[ ! -d $YUPPSSH_DOCKER_CERTS/registry.example.io ]] || fail "emptied cert dir left"
+  [[ -e $YUPPSSH_DOCKER_CERTS/mine.example.io/other.crt ]] || fail "other cert removed"
+  [[ ! -e $YUPPSSH_REGISTRY_PIDFILE ]] || fail "pidfile left"
+}
+
+test_registry_stale_pid_not_socat_is_not_killed() {
+  load_conf --no-stubs
+  stub_registry_host
+  /bin/sleep 30 &!
+  local other=$!
+  print -r -- $other >| $YUPPSSH_REGISTRY_PIDFILE
+  local out=$(cache_session docker-proxy-on)
+  local alive=0
+  kill -0 $other 2>/dev/null && alive=1
+  kill $other 2>/dev/null
+  [[ $alive == 1 ]] || fail "killed a process that is not socat"
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+}
+
+test_registry_without_socat_skips_the_registry_part() {
+  load_conf --no-stubs
+  stub_registry_host
+  /bin/rm -f $STUB_BIN/socat
+  local before=$(reg_state)
+  local out=$(cache_session docker-proxy-on 'cat $YUPPSSH_DOCKER_DROPIN > '$SANDBOX'/dropin.on; cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  [[ $out == *"registry cache skipped: needs socat on this host"* ]] || fail "message: $out"
+  [[ $(<$SANDBOX/dropin.on) == *'"NO_PROXY=localhost,127.0.0.1"'* ]] || fail "NO_PROXY: $(<$SANDBOX/dropin.on)"
+  assert_eq "$(grep -c yuppssh-proxy $SANDBOX/hosts.on)" 0 "hosts"
+  assert_eq "$(reg_state)" "$before" "state"
+}
+
+test_registry_socat_that_dies_rolls_back() {
+  load_conf --no-stubs
+  stub_registry_host
+  stub_cmd socat 'exit 1'
+  local before=$(reg_state)
+  local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on; cat $YUPPSSH_DOCKER_DROPIN > '$SANDBOX'/dropin.on')
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  [[ $out == *"registry cache skipped: socat could not listen on 127.0.0.1:443"* ]] || fail "message: $out"
+  assert_eq "$(grep -c yuppssh-proxy $SANDBOX/hosts.on)" 0 "hosts"
+  [[ $(<$SANDBOX/dropin.on) == *'"NO_PROXY=localhost,127.0.0.1"'* ]] || fail "NO_PROXY"
+  assert_eq "$(reg_state)" "$before" "state"
+}
+
+test_registry_hosts_without_trailing_newline() {
+  load_conf --no-stubs
+  stub_registry_host
+  printf '127.0.0.1 localhost' >| $YUPPSSH_HOSTS_FILE
+  local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on')
+  assert_eq "$(<$SANDBOX/hosts.on)" $'127.0.0.1 localhost\n127.0.0.1 registry.example.io other.example.io # yuppssh-proxy' hosts
+}
+
+test_registry_docker_wrapper_notes_the_cache() {
+  load_conf --no-stubs
+  stub_registry_host
+  local out=$(print -l 'docker-proxy-on >/dev/null' 'docker ps' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"[yuppssh-proxy] docker via the docker daemon's proxy (docker-proxy-off undoes it); registry.example.io other.example.io from the registry cache"* ]] || fail "note: $out"
 }
 
 run_all

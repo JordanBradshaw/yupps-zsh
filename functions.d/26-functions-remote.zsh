@@ -524,25 +524,6 @@ function _zc_yuppssh_gost() {
     fi
 }
 
-##? _zc_yuppssh_zot_config DIR PORT - print the config for zot on 127.0.0.1:PORT: a Docker Hub pull-through cache stored in DIR/zot
-function _zc_yuppssh_zot_config() {
-    # docker2s2: keep Docker Hub's Docker-format manifests (and digests) as is.
-    print -r -- '{
-  "distSpecVersion": "1.1.1",
-  "storage": { "rootDirectory": "'$1/zot'" },
-  "http": { "address": "127.0.0.1", "port": "'$2'", "compat": ["docker2s2"] },
-  "log": { "level": "warn", "output": "'$1/zot.log'" },
-  "extensions": {
-    "sync": {
-      "enable": true,
-      "registries": [
-        { "urls": ["https://registry-1.docker.io"], "onDemand": true, "tlsVerify": true }
-      ]
-    }
-  }
-}'
-}
-
 ##? _zc_yuppssh_deploy - find the chezmoi-deploy checkout (ZSSH_DEPLOY, next to the chezmoi repo, or in the data dir); $REPLY is its path
 function _zc_yuppssh_deploy() {
     emulate -L zsh
@@ -735,38 +716,199 @@ if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir @N@ $d"; else rm -rf "$d"; exit 
     return 0
 }
 
-##? _zc_yuppssh_zot NAME - start zot (a Docker Hub cache, see _zc_yuppssh_zot_config) unless it is running; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
-function _zc_yuppssh_zot() {
-    local port=${YUPPSSH_ZOT_PORT:-5050} pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.pid
-    local portfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.port running
-    local dir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh
-    if [[ $port != <1-65535> ]]; then
-        print -u2 "$1: YUPPSSH_ZOT_PORT=$port is not a port; docker cache off"
-        return 1
-    fi
-    # A running zot keeps the port it started on.
-    if _zc_yuppssh_pid $pidfile >/dev/null; then
-        { running=$(<$portfile) } 2>/dev/null
-        [[ $running == <1-65535> ]] && port=$running
-        REPLY=$port
-        return 0
-    fi
-    if (( ! ${+commands[zot]} )); then
-        print -u2 "$1: zot not found (https://github.com/project-zot/zot); docker cache off"
+##? _zc_yuppssh_registry_config DIR PORT HOST... - print the config for zot on 127.0.0.1:PORT over TLS: an on-demand cache of the registries HOST..., in that order, stored in DIR/zot
+function _zc_yuppssh_registry_config() {
+    emulate -L zsh
+    local dir=$1 port=$2 h regs=
+    shift 2
+    for h in "$@"; do
+        regs+=${regs:+,}'
+        { "urls": ["https://'$h'"], "onDemand": true, "tlsVerify": true }'
+    done
+    # docker2s2: keep the registries' Docker-format manifests (and digests) as is.
+    print -r -- '{
+  "distSpecVersion": "1.1.1",
+  "storage": { "rootDirectory": "'$dir/zot'" },
+  "http": {
+    "address": "127.0.0.1",
+    "port": "'$port'",
+    "compat": ["docker2s2"],
+    "tls": { "cert": "'$dir/server.crt'", "key": "'$dir/server.key'" }
+  },
+  "log": { "level": "warn", "output": "'$dir/zot.log'" },
+  "extensions": {
+    "sync": {
+      "enable": true,
+      "credentialsFile": "'$dir/credentials.json'",
+      "registries": ['$regs'
+      ]
+    }
+  }
+}'
+}
+
+##? _zc_yuppssh_registry_ca BASE HOST... - make the local CA (BASE/ca, once) and a server cert for HOST... (BASE/registry, again when the list changes); $REPLY is 1 if the cert is new, else 0
+function _zc_yuppssh_registry_ca() {
+    emulate -L zsh
+    local base=$1 want old= ca=$1/ca reg=$1/registry tmp
+    shift
+    want=${(j: :)@}
+    if (( ! ${+commands[openssl]} )); then
         return 1
     fi
     zmodload -F zsh/files b:zf_mkdir b:zf_rm
+    zf_mkdir -p -- $ca $reg || return 1
+    local um=$(umask)
+    umask 077
+    {
+    if [[ ! -s $ca/ca.key || ! -s $ca/ca.crt ]]; then
+        command openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=yuppssh-proxy-ca \
+            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+            -keyout $ca/ca.key -out $ca/ca.crt >/dev/null 2>&1 || { zf_rm -f -- $ca/ca.key $ca/ca.crt; return 1 }
+    fi
+    { old=$(<$reg/hosts) } 2>/dev/null
+    REPLY=0
+    [[ $old == $want && -s $reg/server.crt && -s $reg/server.key ]] && return 0
+    tmp=$reg/server.new
+    local -a san
+    local h
+    for h in "$@"; do san+=(DNS:$h); done
+    print -r -- "subjectAltName=${(j:,:)san}
+extendedKeyUsage=serverAuth
+basicConstraints=CA:FALSE" >| $tmp.ext
+    {
+        command openssl req -newkey rsa:2048 -nodes -subj /CN=$1 -keyout $reg/server.key -out $tmp.csr >/dev/null 2>&1 &&
+            command openssl x509 -req -in $tmp.csr -CA $ca/ca.crt -CAkey $ca/ca.key -CAcreateserial \
+                -days 3650 -extfile $tmp.ext -out $reg/server.crt >/dev/null 2>&1
+    } || { zf_rm -f -- $reg/server.key $reg/server.crt $reg/hosts $tmp.csr $tmp.ext; return 1 }
+    zf_rm -f -- $tmp.csr $tmp.ext
+    print -r -- $want >| $reg/hosts
+    REPLY=1
+    } always {
+        umask $um
+    }
+}
+
+##? _zc_yuppssh_registry_creds NAME DIR HOST... - write DIR/credentials.json (mode 600) for zot's sync from docker's config; warns for a HOST with none; $REPLY is 1 if the file changed, else 0
+function _zc_yuppssh_registry_creds() {
+    emulate -L zsh
+    local name=$1 dir=$2 cfg=${DOCKER_CONFIG:-$HOME/.docker}/config.json
+    shift 2
+    local h helper user pass out= got old= zero=00000000-0000-0000-0000-000000000000 k
+    local um=$(umask)
+    umask 077
+    {
+    zmodload -F zsh/files b:zf_mkdir b:zf_rm
+    zf_mkdir -p -- $dir || return 1
+    for h in "$@"; do
+        user= pass= helper=
+        if [[ -r $cfg ]] && (( ${+commands[jq]} )); then
+            helper=$(command jq -r --arg h $h '.credHelpers[$h] // .credsStore // empty' $cfg 2>/dev/null)
+            if [[ $helper =~ '^[A-Za-z0-9._-]+$' ]] && (( ${+commands[docker-credential-$helper]} )); then
+                got=$(print -r -- $h | command docker-credential-$helper get 2>/dev/null)
+                user=$(print -r -- $got | command jq -r '.Username // empty' 2>/dev/null)
+                pass=$(print -r -- $got | command jq -r '.Secret // empty' 2>/dev/null)
+            fi
+            if [[ -z $user || -z $pass ]]; then
+                user= pass=
+                for k in $h https://$h; do
+                    got=$(command jq -c --arg k $k '(.auths[$k] // {}) | if (.identitytoken // "") != "" then
+                        ((.auth // "") | (try @base64d catch "") | split(":") | .[0] // "") as $u |
+                        {u: (if $u == "" then "'$zero'" else $u end), p: .identitytoken}
+                      elif (.auth // "") != "" then (.auth | @base64d | capture("^(?<u>[^:]*):(?<p>.*)$"))
+                      else empty end' $cfg 2>/dev/null)
+                    if [[ -n $got ]]; then
+                        user=$(print -r -- $got | command jq -r '.u // .Username // empty')
+                        pass=$(print -r -- $got | command jq -r '.p // .Secret // empty')
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ -z $user || -z $pass ]]; then
+            print -u2 "$name: no credentials for $h in ${cfg/#$HOME/~}; syncing anonymously (docker login $h; for Azure: az acr login -n NAME)"
+            continue
+        fi
+        out+=$(U=$user P=$pass command jq -nc --arg h $h '{($h): {username: env.U, password: env.P}}')$'\n'
+    done
+    if (( ${+commands[jq]} )); then
+        out=$(print -r -- $out | command jq -s 'add // {}')
+    else
+        out='{}'
+    fi
+    { old=$(<$dir/credentials.json) } 2>/dev/null
+    REPLY=0
+    [[ $old == $out ]] && return 0
+    print -r -- $out >| $dir/credentials.json
+    REPLY=1
+    } always {
+        umask $um
+    }
+}
+
+##? _zc_yuppssh_registry NAME - start zot over TLS as a cache of the registries in YUPPSSH_REGISTRIES (see _zc_yuppssh_registry_config), restarting it when its cert, credentials or config changed; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
+function _zc_yuppssh_registry() {
+    emulate -L zsh
+    local name=$1 port=${YUPPSSH_REGISTRY_PORT:-5443} rt=${XDG_RUNTIME_DIR:-/tmp}
+    local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh pid h
+    local dir=$base/registry pidfile=$rt/yuppssh-registry.pid portfile=$rt/yuppssh-registry.port
+    local -a hosts=(${=YUPPSSH_REGISTRIES})
+    (( $#hosts )) || return 1
+    if [[ $port != <1-65535> ]]; then
+        print -u2 "$name: YUPPSSH_REGISTRY_PORT=$port is not a port; registry cache off"
+        return 1
+    fi
+    for h in $hosts; do
+        if [[ ! $h =~ '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' ]]; then
+            print -u2 "$name: YUPPSSH_REGISTRIES: $h is not a host name; registry cache off"
+            return 1
+        fi
+    done
+    local cert_new creds_new
+    if (( ! ${+commands[zot]} )); then
+        print -u2 "$name: zot not found (https://github.com/project-zot/zot); registry cache off"
+        return 1
+    fi
+    if (( ! ${+commands[openssl]} )); then
+        print -u2 "$name: openssl not found; registry cache off"
+        return 1
+    fi
+    _zc_yuppssh_registry_ca $base $hosts || {
+        print -u2 "$name: could not make the registry cache's certificate; registry cache off"
+        return 1
+    }
+    cert_new=$REPLY
+    _zc_yuppssh_registry_creds $name $dir $hosts || return 1
+    creds_new=$REPLY
+    local conf old=
+    conf=$(_zc_yuppssh_registry_config $dir $port $hosts)
+    { old=$(<$dir/zot.json) } 2>/dev/null
+    zmodload -F zsh/files b:zf_mkdir b:zf_rm
+    if pid=$(_zc_yuppssh_pid $pidfile); then
+        if [[ $cert_new == 0 && $creds_new == 0 && $old == $conf ]]; then
+            REPLY=$port
+            return 0
+        fi
+        kill $pid 2>/dev/null
+        zmodload zsh/zselect
+        integer n
+        for (( n = 0; n < 50; n++ )); do
+            kill -0 $pid 2>/dev/null || break
+            zselect -t 10
+        done
+        zf_rm -f -- $pidfile $portfile
+    fi
     zf_mkdir -p -- $dir/zot || return 1
-    _zc_yuppssh_zot_config $dir $port >| $dir/zot.json || return 1
+    print -r -- $conf >| $dir/zot.json || return 1
     command zot serve $dir/zot.json </dev/null >/dev/null 2>&1 &!
-    local pid=$!
+    pid=$!
     print -r -- $pid >| $pidfile
     print -r -- $port >| $portfile
     zmodload zsh/zselect
     zselect -t 30
     if ! kill -0 $pid 2>/dev/null; then
         zf_rm -f -- $pidfile $portfile
-        print -u2 "$1: zot failed to listen on 127.0.0.1:$port (port in use? see $dir/zot.log; YUPPSSH_ZOT_PORT moves it); docker cache off"
+        print -u2 "$name: the registry cache's zot failed to listen on 127.0.0.1:$port (port in use? see $dir/zot.log; YUPPSSH_REGISTRY_PORT moves it); registry cache off"
         return 1
     fi
     REPLY=$port
@@ -783,9 +925,6 @@ function _zc_yuppssh_zot() {
 ##? pull (a systemd drop-in, undone on exit); a [yuppssh-proxy] prompt and a
 ##? banner (`yuppssh-proxy` prints it again). Nothing stays on HOST: the files
 ##? are in a temp dir removed on exit. Needs gost here, bash on HOST.
-##? With zot here, docker-proxy-on also makes HOST's docker pull Docker Hub
-##? images through a cache here (zot on 127.0.0.1:${YUPPSSH_ZOT_PORT:-5050},
-##? left running for later shells; on HOST it is PORT+1).
 ##? docker login (e.g. to a private registry, pulled over the proxy) keeps its
 ##? credentials in the temp dir (DOCKER_CONFIG), so they go on exit.
 ##? The shell forwards your ssh agent (-A) so git over ssh can use your keys.
@@ -793,6 +932,14 @@ function _zc_yuppssh_zot() {
 ##? git or make missing on HOST (or a git without https) are shipped into the
 ##? session dir from ~/.cache/yuppssh/tools/ARCH, built once with chezmoi-deploy;
 ##? nothing stays on HOST.
+##? With YUPPSSH_REGISTRIES (space-separated private registry host names, e.g.
+##? registry.example.io) and zot and openssl here, docker-proxy-on also makes
+##? HOST's docker pull from those registries through a TLS zot cache here
+##? (127.0.0.1:${YUPPSSH_REGISTRY_PORT:-5443}, left running; PORT+1 on HOST):
+##? the names point at 127.0.0.1 in HOST's /etc/hosts, a local CA is trusted in
+##? /etc/docker/certs.d, and socat (needed on HOST) takes its port 443 there.
+##? Images pulled once stay available offline. The cache logs in with your
+##? docker config (docker login NAME; az acr login -n NAME) as the zot here.
 function yuppssh-proxy-shell() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
@@ -820,15 +967,19 @@ function yuppssh-proxy-shell() {
     local pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-proxy-shell-$port.pid pid
     _zc_yuppssh_gost $0 $port $pidfile || return 1
     pid=$REPLY
-    # The Docker Hub cache: HOST's PORT+1 forwards to zot here. Without zot
-    # (or a port left for it) the shell still works, without the cache.
-    local cache= zot_port
-    local -a cache_fwd
-    if (( port < 65535 )) && _zc_yuppssh_zot $0; then
-        zot_port=$REPLY cache=$(( port + 1 ))
-        cache_fwd=(-R 127.0.0.1:$cache:127.0.0.1:$zot_port)
+    # The private registries' cache: PORT+1 on HOST forwards to the TLS zot here.
+    local regs= regpem= reg_port
+    local -a reg_fwd
+    if [[ -n ${YUPPSSH_REGISTRIES//[[:space:]]/} ]]; then
+        if (( port > 65534 )); then
+            print -u2 "$0: PORT+1 is not a port; registry cache off (use a lower -p)"
+        elif _zc_yuppssh_registry $0; then
+            reg_port=$REPLY regs=${(j: :)${=YUPPSSH_REGISTRIES}}
+            regpem=$(<${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/ca/ca.crt)
+            reg_fwd=(-R 127.0.0.1:$(( port + 1 )):127.0.0.1:$reg_port)
+        fi
     fi
-    rc=${rc//@CACHE@/$cache} wrap=${wrap//@CACHE@/$cache}
+    rc=${${rc//@REGISTRIES@/$regs}//@REGPORT@/${regs:+$(( port + 1 ))}} wrap=${wrap//@REGISTRIES@/$regs}
     # Ctrl-C while shipping (a build can take minutes) must not leave gost up.
     local shipdir shipped= n
     zmodload -F zsh/files b:zf_rm
@@ -855,7 +1006,8 @@ trap '\''rm -rf "$d"'\'' EXIT HUP INT TERM
 mkdir "$d/bin" "$d/docker" &&
 printf "%s\n" '${(qq)rc}' >"$d/rc" &&
 printf "%s\n" '${(qq)wrap}' >"$d/bin/.wrap" &&
-chmod 755 "$d/bin/.wrap" || exit 1
+'${regpem:+'printf "%s\n" '${(qq)regpem}' >"$d/registry-ca.crt" &&
+'}'chmod 755 "$d/bin/.wrap" || exit 1
 if [ -d "$d/tools/bin" ]; then PATH="$d/tools/bin:$PATH"; export PATH; fi
 for t in apt apt-get git curl wget pip pip3 podman docker; do
     command -v "$t" >/dev/null 2>&1 && ln -s .wrap "$d/bin/$t"
@@ -867,7 +1019,7 @@ bash --rcfile "$d/rc" -i'
     # Its own connection: on a shared one (ControlMaster) the -R forward
     # would outlive this shell.
     command ssh -A -t -o ControlPath=none -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
+        -R 127.0.0.1:$port:127.0.0.1:$port $reg_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     if (( status_ == 255 )) && [[ -n $shipdir ]]; then
         _zc_yuppssh_aux $host "rm -rf ${(q)shipdir}" ${opts[-i]:+-i} ${opts[-i]} "$@" </dev/null >/dev/null 2>&1

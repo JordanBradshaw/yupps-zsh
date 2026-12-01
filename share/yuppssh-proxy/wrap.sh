@@ -6,7 +6,8 @@ tool=${0##*/} dir=${0%/*}
 PATH=$(printf '%s' ":$PATH:" | sed "s|:$dir:|:|g; s|^:||; s|:\$||")
 url=http://127.0.0.1:@PORT@
 dropin=${YUPPSSH_DOCKER_DROPIN:-/etc/systemd/system/docker.service.d/yuppssh-proxy.conf}
-backup=${YUPPSSH_DOCKER_JSON:-/etc/docker/daemon.json}.yuppssh-proxy
+hosts=${YUPPSSH_HOSTS_FILE:-/etc/hosts}
+registries="@REGISTRIES@"
 case $tool in
     apt | apt-get)
         note="its proxy options ($url)"
@@ -16,12 +17,13 @@ case $tool in
         # set here, after sudo, so sudo docker uses it too.
         DOCKER_CONFIG=${dir%/bin}/docker
         export DOCKER_CONFIG
-        if [ -e "$dropin" ] && [ -e "$backup" ]; then
-            note="the docker daemon's proxy and Docker Hub cache (docker-proxy-off undoes them)"
-        elif [ -e "$dropin" ]; then
+        if [ -e "$dropin" ]; then
             note="the docker daemon's proxy (docker-proxy-off undoes it)"
         else
             note="nothing: the daemon pulls; run docker-proxy-on first"
+        fi
+        if [ -n "$registries" ] && [ -e "$dropin" ] && grep -q '# yuppssh-proxy$' "$hosts" 2>/dev/null; then
+            note="$note; $registries from the registry cache"
         fi ;;
     *)
         if [ -n "${https_proxy:-}" ]; then
