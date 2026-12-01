@@ -520,6 +520,57 @@ function _zc_yuppssh_gost() {
     fi
 }
 
+##? _zc_yuppssh_zot_config DIR PORT - print the config for zot on 127.0.0.1:PORT: a Docker Hub pull-through cache stored in DIR/zot
+function _zc_yuppssh_zot_config() {
+    # docker2s2: keep Docker Hub's Docker-format manifests (and digests) as is.
+    print -r -- '{
+  "distSpecVersion": "1.1.1",
+  "storage": { "rootDirectory": "'$1/zot'" },
+  "http": { "address": "127.0.0.1", "port": "'$2'", "compat": ["docker2s2"] },
+  "log": { "level": "warn", "output": "'$1/zot.log'" },
+  "extensions": {
+    "sync": {
+      "enable": true,
+      "registries": [
+        { "urls": ["https://registry-1.docker.io"], "onDemand": true, "tlsVerify": true }
+      ]
+    }
+  }
+}'
+}
+
+##? _zc_yuppssh_zot NAME - start zot (a Docker Hub cache, see _zc_yuppssh_zot_config) unless it is running; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
+function _zc_yuppssh_zot() {
+    local port=${YUPPSSH_ZOT_PORT:-5050} pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.pid
+    local dir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh
+    if [[ $port != <1-65535> ]]; then
+        print -u2 "$1: YUPPSSH_ZOT_PORT=$port is not a port; docker cache off"
+        return 1
+    fi
+    if _zc_yuppssh_pid $pidfile >/dev/null; then
+        REPLY=$port
+        return 0
+    fi
+    if (( ! ${+commands[zot]} )); then
+        print -u2 "$1: zot not found (https://github.com/project-zot/zot); docker cache off"
+        return 1
+    fi
+    zmodload -F zsh/files b:zf_mkdir b:zf_rm
+    zf_mkdir -p -- $dir/zot || return 1
+    _zc_yuppssh_zot_config $dir $port >| $dir/zot.json || return 1
+    command zot serve $dir/zot.json </dev/null >/dev/null 2>&1 &!
+    local pid=$!
+    print -r -- $pid >| $pidfile
+    zmodload zsh/zselect
+    zselect -t 30
+    if ! kill -0 $pid 2>/dev/null; then
+        zf_rm -f -- $pidfile
+        print -u2 "$1: zot failed to listen on 127.0.0.1:$port (port in use? see $dir/zot.log; YUPPSSH_ZOT_PORT moves it); docker cache off"
+        return 1
+    fi
+    REPLY=$port
+}
+
 ##? yuppssh-proxy-shell [-i KEY] [-p PORT] [user@]HOST [SSH_ARGS...] - a shell on HOST (no internet of its own) that reaches the internet through this machine; exit it to close the proxy
 ##? -i KEY  ssh identity file (other ssh options go after HOST)
 ##? -p  port, here and on HOST (default 3129; yuppssh-share uses 3128)

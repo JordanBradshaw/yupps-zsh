@@ -789,6 +789,89 @@ test_proxy_shell_usage_and_missing_gost() {
   yuppssh-proxy-shell box 2>/dev/null; assert_eq $? 127 "no gost"
 }
 
+# _zc_yuppssh_zot: zot's stub logs its arguments and stays up like the real
+# one; kill_zot stops the pidfile's process.
+stub_zot() {
+  stub_cmd zot 'echo "$*" > '$SANDBOX'/zot.log; exec /bin/sleep 30'
+  export XDG_DATA_HOME=$SANDBOX/data
+}
+kill_zot() {
+  local p
+  { p=$(<$SANDBOX/yuppssh-zot.pid) } 2>/dev/null && kill $p 2>/dev/null
+  true
+}
+
+test_zot_config_has_cache_settings() {
+  load_conf --no-stubs
+  local out=$(_zc_yuppssh_zot_config /d 5050)
+  out=${out//[[:space:]]/}
+  [[ $out == *'"compat":["docker2s2"]'* ]] || fail "compat: $out"
+  [[ $out == *'"onDemand":true'* ]] || fail "onDemand: $out"
+  [[ $out == *'"tlsVerify":true'* ]] || fail "tlsVerify: $out"
+  [[ $out == *'"urls":["https://registry-1.docker.io"]'* ]] || fail "upstream: $out"
+  [[ $out == *'"address":"127.0.0.1"'* ]] || fail "address: $out"
+  [[ $out == *'"port":"5050"'* ]] || fail "port: $out"
+  [[ $out == *'"rootDirectory":"/d/zot"'* ]] || fail "storage: $out"
+  [[ $out == *'"output":"/d/zot.log"'* ]] || fail "log: $out"
+  [[ $out != *preserveDigest* ]] || fail "preserveDigest: $out"
+}
+
+test_zot_starts_and_writes_pidfile() {
+  load_conf --no-stubs
+  stub_zot
+  _zc_yuppssh_zot yuppssh-proxy-shell
+  assert_eq $? 0 status
+  assert_eq "$REPLY" 5050 port
+  assert_eq "$(<$SANDBOX/zot.log)" "serve $SANDBOX/data/yuppssh/zot.json" args
+  [[ -d $SANDBOX/data/yuppssh/zot ]] || fail "no storage dir"
+  local pid=$(<$SANDBOX/yuppssh-zot.pid)
+  kill -0 $pid 2>/dev/null || fail "pid $pid not running"
+  kill_zot
+}
+
+test_zot_reuses_running() {
+  load_conf --no-stubs
+  stub_zot
+  stub_cmd zot ': > '$SANDBOX'/zot-ran'
+  /bin/sleep 30 &!
+  print $! >| $SANDBOX/yuppssh-zot.pid
+  _zc_yuppssh_zot yuppssh-proxy-shell
+  assert_eq $? 0 status
+  assert_eq "$REPLY" 5050 port
+  kill_zot
+  [[ ! -e $SANDBOX/zot-ran ]] || fail "started a second zot"
+}
+
+test_zot_port_env() {
+  load_conf --no-stubs
+  stub_zot
+  YUPPSSH_ZOT_PORT=6000 _zc_yuppssh_zot yuppssh-proxy-shell
+  kill_zot
+  assert_eq "$REPLY" 6000 port
+  local conf=$(<$SANDBOX/data/yuppssh/zot.json)
+  [[ ${conf//[[:space:]]/} == *'"port":"6000"'* ]] || fail "config port"
+}
+
+test_zot_missing_is_not_fatal() {
+  load_conf --no-stubs
+  export XDG_DATA_HOME=$SANDBOX/data
+  local err
+  err=$(_zc_yuppssh_zot yuppssh-proxy-shell 2>&1)
+  assert_eq $? 1 status
+  [[ $err == *'yuppssh-proxy-shell: zot not found'*'cache off'* ]] || fail "err: [$err]"
+}
+
+test_zot_start_failure_is_not_fatal() {
+  load_conf --no-stubs
+  stub_zot
+  stub_cmd zot 'exit 1'
+  local err
+  err=$(_zc_yuppssh_zot yuppssh-proxy-shell 2>&1)
+  assert_eq $? 1 status
+  [[ $err == *'yuppssh-proxy-shell: zot failed'*'cache off'* ]] || fail "err: [$err]"
+  [[ ! -e $SANDBOX/yuppssh-zot.pid ]] || fail "pidfile left"
+}
+
 # yuppssh-port: ssh's stub logs its arguments; `-O check` succeeds once
 # $SANDBOX/up exists; a command with `ss -Hltnp` prints $SANDBOX/ss.out.
 stub_port() {
