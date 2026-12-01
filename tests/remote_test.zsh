@@ -751,7 +751,7 @@ test_proxy_shell_ssh_args_and_gost() {
   SSH_STATUS=3 yuppssh-proxy-shell me@box -J jump >/dev/null
   assert_eq $? 3 "ssh's status"
   assert_eq "$(<$SANDBOX/ssh.log)" \
-    "-t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -R 127.0.0.1:3130:127.0.0.1:5050 -J jump me@box" ssh
+    "-A -t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -R 127.0.0.1:3130:127.0.0.1:5050 -J jump me@box" ssh
   assert_eq "$(<$SANDBOX/gost.log)" "-L auto://127.0.0.1:3129" gost
   [[ ! -e $SANDBOX/yuppssh-proxy-shell-3129.pid ]] || fail "pidfile left"
 }

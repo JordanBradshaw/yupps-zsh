@@ -596,7 +596,8 @@ function _zc_yuppssh_zot() {
 ##? left running for later shells; on HOST it is PORT+1).
 ##? docker login (e.g. to a private registry, pulled over the proxy) keeps its
 ##? credentials in the temp dir (DOCKER_CONFIG), so they go on exit.
-##? SSH_ARGS go to ssh before HOST, e.g. -A to use this machine's keys for git.
+##? The shell forwards your ssh agent (-A) so git over ssh can use your keys.
+##? SSH_ARGS go to ssh before HOST.
 function yuppssh-proxy-shell() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
@@ -650,7 +651,7 @@ bash --rcfile "$d/rc" -i'
     integer status_
     # Its own connection: on a shared one (ControlMaster) the -R forward
     # would outlive this shell.
-    command ssh -t -o ControlPath=none -o ExitOnForwardFailure=yes \
+    command ssh -A -t -o ControlPath=none -o ExitOnForwardFailure=yes \
         -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     kill $pid 2>/dev/null
