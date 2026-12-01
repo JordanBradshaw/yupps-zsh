@@ -44,6 +44,49 @@ function _zc_help_index() {
     done
 }
 
+##? _zc_help_color - succeed if help should be colored: stdout is a terminal and NO_COLOR is unset
+function _zc_help_color() {
+    [[ -t 1 && -z ${NO_COLOR:-} ]]
+}
+
+##? _zc_help_render [-c] TEXT - print ##? notes TEXT, colored on a terminal (always with -c):
+##? the name bold cyan, its arguments yellow, options at the start of a line
+##? green, heading lines (`Modes:`) bold
+function _zc_help_render() {
+    emulate -L zsh
+    setopt extended_glob
+    local color=0
+    if [[ $1 == -c ]]; then
+        color=1
+        shift
+    elif _zc_help_color; then
+        color=1
+    fi
+    if (( ! color )); then
+        print -r -- "$1"
+        return
+    fi
+    local -a lines=("${(@f)1}")
+    local e=$'\e[' r=$'\e[0m' line head args summary
+    head=$lines[1]
+    summary=
+    if [[ $head == *' - '* ]]; then
+        summary=" - ${head#* - }"
+        head=${head%% - *}
+    fi
+    args=
+    [[ $head == *' '* ]] && args=" ${e}33m${head#* }$r"
+    print -r -- "${e}1;36m${head%% *}$r$args$summary"
+    for line in "${(@)lines[2,-1]}"; do
+        if [[ $line == (#b)([[:space:]]#)(-[^[:space:]]##(' '[A-Z][A-Z_]#)#)('  '*) ]]; then
+            line="$match[1]${e}32m$match[2]$r$match[4]"
+        elif [[ $line == [[:space:]]#[[:alpha:]][[:alnum:][:blank:]]#: ]]; then
+            line="${e}1m$line$r"
+        fi
+        print -r -- "$line"
+    done
+}
+
 ##? zhelp [-a] [NAME] - list documented functions defined in this shell (-a includes _private ones), or show NAME's notes and where it is defined
 ##? NAME may be a function this shell doesn't define (a Termux-only one, say).
 function zhelp() {
@@ -60,9 +103,13 @@ function zhelp() {
             print -u2 -r -- "zhelp: no ##? notes for $1"
             return 1
         fi
-        print -r -- "$_zc_help_notes[$1]"
+        _zc_help_render "$_zc_help_notes[$1]"
         print -r -- ""
-        print -r -- "defined in $_zc_help_where[$1]"
+        if _zc_help_color; then
+            print -r -- $'\e[2m'"defined in $_zc_help_where[$1]"$'\e[0m'
+        else
+            print -r -- "defined in $_zc_help_where[$1]"
+        fi
         return 0
     fi
 

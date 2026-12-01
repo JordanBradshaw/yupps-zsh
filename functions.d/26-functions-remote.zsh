@@ -12,7 +12,9 @@ typeset -g _zc_remote_ros=${${(%):-%x}:A:h:h}/share/yuppssh-ros
 ##? _zc_yuppssh_notes NAME - print NAME's ##? notes (from zhelp's index)
 function _zc_yuppssh_notes() {
     (( ${+functions[_zc_help_index]} )) && _zc_help_index
-    if (( ${+_zc_help_notes[$1]} )); then
+    if (( ${+_zc_help_notes[$1]} )) && (( ${+functions[_zc_help_render]} )); then
+        _zc_help_render "$_zc_help_notes[$1]"
+    elif (( ${+_zc_help_notes[$1]} )); then
         print -r -- "$_zc_help_notes[$1]"
     else
         print -r -- "$1: no notes"
@@ -39,8 +41,10 @@ function yuppssh() {
         print -r -- "usage: yuppssh COMMAND [ARGS...] runs yuppssh-COMMAND; yuppssh-COMMAND --help shows one"
         print -r -- "every command takes -i KEY (an ssh identity file) before HOST"
         print -r -- ""
+        local c= n=
+        (( ${+functions[_zc_help_color]} )) && _zc_help_color && c=$'\e[1;36m' n=$'\e[0m'
         for name in $names; do
-            printf '  %-*s  %s\n' $width ${name#yuppssh-} "${_zc_help_summary[$name]}"
+            printf '  %s%-*s%s  %s\n' "$c" $width ${name#yuppssh-} "$n" "${_zc_help_summary[$name]}"
         done
         for name in $names; do
             print -r -- ""

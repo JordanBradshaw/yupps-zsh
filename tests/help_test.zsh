@@ -95,6 +95,32 @@ test_zhelp_all_includes_private_functions() {
   [[ $out == *_private_helper* ]] || fail "zhelp -a: $out"
 }
 
+# _zc_help_render [-c] TEXT: notes as they are, or with -c colored: the name
+# bold cyan, its arguments yellow, option lines' options green, headings bold.
+test_render_plain_without_c() {
+  load_conf
+  local text=$'greet NAME - say hi\n-i KEY  a key\nModes:\n  --auto  default'
+  assert_eq "$(_zc_help_render $text)" "$text"
+}
+
+test_render_colors_with_c() {
+  load_conf
+  local e=$'\e' r=$'\e[0m'
+  local out=$(_zc_help_render -c $'greet [-i KEY] NAME - say hi\n-i KEY  a key\n  --auto       default x\nModes:\nplain text, -x inside')
+  local -a want=(
+    "${e}[1;36mgreet$r ${e}[33m[-i KEY] NAME$r - say hi"
+    "${e}[32m-i KEY$r  a key"
+    "  ${e}[32m--auto$r       default x"
+    "${e}[1mModes:$r"
+    "plain text, -x inside")
+  assert_eq "$out" "${(F)want}"
+}
+
+test_render_name_only_line() {
+  load_conf
+  assert_eq "$(_zc_help_render -c 'bare')" $'\e[1;36mbare\e[0m'
+}
+
 test_zhelp_name_shows_notes_and_location() {
   load_conf 10-a.zsh "$FIXTURE"
   assert_eq "$(zhelp greet)" $'greet NAME - say hello to NAME\nPrints "hello, NAME".\n\ndefined in '"$SANDBOX/notes/10-a.zsh:4"

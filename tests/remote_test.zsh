@@ -8,6 +8,7 @@
 
 typeset -g REPO_DIR=${0:A:h:h}
 typeset -g CONF=$REPO_DIR/functions.d/26-functions-remote.zsh
+typeset -g ZSH_BIN=$(whence -p zsh)
 source $REPO_DIR/tests/lib.zsh
 
 # load_conf [--no-stubs | TOOL...]: stub TOOLs (default: all of them) and
@@ -573,6 +574,26 @@ test_yuppssh_help_lists_helpers_and_their_notes() {
   [[ $out == *'-n  tunnel only'* ]] || fail "no yuppssh-browser notes"
   assert_eq "$(yuppssh)" "$out" "no arguments"
   assert_eq "$(yuppssh -h)" "$out" "-h"
+}
+
+# --help is colored on a terminal (not with NO_COLOR), plain in a pipe.
+help_on_tty() {
+  SHELL=/bin/sh /usr/bin/script -qec \
+    "/usr/bin/env $1 $ZSH_BIN -fc 'source $CONF; source $REPO_DIR/functions.d/27-functions-help.zsh; $2'" /dev/null |
+    /usr/bin/tr -d '\r'
+}
+
+test_help_colored_on_a_terminal() {
+  [[ -x /usr/bin/script ]] || { print -u2 "    (skipped: no script)"; return 0 }
+  load_conf
+  local out=$(help_on_tty -uNO_COLOR 'yuppssh-port --help')
+  [[ $out == $'\e[1;36myuppssh-port\e[0m \e[33m'* ]] || fail "port: ${(q+)out}"
+  [[ $out == *$'\e[32m-i KEY\e[0m  ssh identity file'* ]] || fail "option: ${(q+)out}"
+  out=$(help_on_tty -uNO_COLOR 'yuppssh --help')
+  [[ $out == *$'\e[1;36myuppssh-gui\e[0m'* ]] || fail "yuppssh: ${(q+)out}"
+  out=$(help_on_tty NO_COLOR=1 'yuppssh-port --help')
+  [[ $out != *$'\e['* ]] || fail "NO_COLOR: ${(q+)out}"
+  [[ $(yuppssh-port --help) != *$'\e['* ]] || fail "colored in a pipe"
 }
 
 test_yuppssh_runs_subcommand() {
