@@ -45,14 +45,36 @@ _yp_backup=$_yp_json.yuppssh-proxy
 _yp_absent='yuppssh-proxy: absent'
 _yp_docker_on=0
 if command -v docker >/dev/null 2>&1; then
-    # _yp_cache_restore: put the original daemon.json back; 1 without a backup.
+    # _yp_json_put SRC: replace daemon.json with SRC (mode and owner kept from
+    # SRC with -p), through a temp file so a failed copy never leaves half a file.
+    _yp_json_put() {
+        local tmp=$_yp_json.yuppssh-new
+        sudo cp ${2:-} "$1" "$tmp" && sudo mv "$tmp" "$_yp_json" || { sudo rm -f "$tmp"; return 1; }
+    }
+    # _yp_cache_restore: put the original daemon.json back and drop the backup.
+    # 1: no backup; 2: it failed, and the backup is kept for another try.
     _yp_cache_restore() {
         [ -e "$_yp_backup" ] || return 1
         if [ "$(sudo cat "$_yp_backup")" = "$_yp_absent" ]; then
             sudo rm -f "$_yp_json"
         else
-            sudo cp "$_yp_backup" "$_yp_json"
-        fi && sudo rm -f "$_yp_backup"
+            _yp_json_put "$_yp_backup" -p
+        fi && sudo rm -f "$_yp_backup" && return 0
+        echo "could not put back $_yp_json from $_yp_backup" >&2
+        return 2
+    }
+    # _yp_cache_backup: keep daemon.json (or that there was none) as the
+    # backup; written whole or not at all.
+    _yp_cache_backup() {
+        local tmp=$_yp_backup.tmp
+        sudo mkdir -p "${_yp_json%/*}" &&
+            if [ -e "$_yp_json" ]; then
+                sudo cp -p "$_yp_json" "$tmp"
+            else
+                printf '%s\n' "$_yp_absent" | sudo tee "$tmp" >/dev/null
+            fi && sudo mv "$tmp" "$_yp_backup" && return 0
+        sudo rm -f "$tmp"
+        return 1
     }
     # _yp_cache_merge FILE URL: FILE (absent or empty: {}) with URL first in
     # registry-mirrors, other keys as they are. 2: no python3 or jq to do it.
@@ -79,43 +101,60 @@ print(json.dumps(d, indent=2))' "$2"
         fi
     }
     docker-proxy-on() {
-        # A backup here is from a session that ended without undoing it.
-        if [ -e "$_yp_backup" ]; then _yp_cache_restore || return; fi
-        local cached=0 new=$_yp_dir/daemon.json rc
+        local stale=0 cached=0 new=$_yp_dir/daemon.json rc
+        # A backup here is from a session that ended without undoing it: put
+        # its daemon.json back and drop its drop-in (its tunnel is gone).
+        if [ -e "$_yp_backup" ]; then
+            _yp_cache_restore || { echo "docker-proxy-on: left as it was" >&2; return 1; }
+            sudo rm -f "$_yp_dropin"
+            stale=1
+        fi
+        # On a failure after that, restart docker off the dropped session's config.
+        _yp_on_failed() {
+            echo "docker-proxy-on: $1" >&2
+            [ "$stale" = 1 ] && sudo systemctl daemon-reload && sudo systemctl restart docker
+            return 1
+        }
         if [ -n "$_yp_cache_port" ]; then
             _yp_cache_merge "$_yp_json" "http://127.0.0.1:$_yp_cache_port" >"$new"
             rc=$?
             if [ "$rc" = 2 ]; then
                 printf '\033[1;33m[yuppssh-proxy]\033[0m docker cache skipped: needs python3 or jq on this host\n'
             elif [ "$rc" != 0 ]; then
-                echo "docker-proxy-on: cannot add the cache to $_yp_json" >&2
+                _yp_on_failed "cannot add the cache to $_yp_json"
                 return 1
             elif dockerd --help 2>&1 | grep -q -- --validate &&
                 ! sudo dockerd --validate --config-file "$new" >/dev/null 2>&1; then
-                echo "docker-proxy-on: dockerd rejects $_yp_json with the cache added; left as it was" >&2
+                _yp_on_failed "dockerd rejects $_yp_json with the cache added; left as it was"
+                return 1
+            elif ! _yp_cache_backup; then
+                _yp_on_failed "could not back up $_yp_json; left as it was"
+                return 1
+            elif ! _yp_json_put "$new"; then
+                _yp_cache_restore
+                _yp_on_failed "could not write $_yp_json"
                 return 1
             else
-                if [ -e "$_yp_json" ]; then
-                    sudo cp "$_yp_json" "$_yp_backup"
-                else
-                    printf '%s\n' "$_yp_absent" | sudo tee "$_yp_backup" >/dev/null
-                fi &&
-                    sudo mkdir -p "${_yp_json%/*}" && sudo cp "$new" "$_yp_json" ||
-                    { _yp_cache_restore; return 1; }
                 cached=1
             fi
         fi
-        sudo mkdir -p "${_yp_dropin%/*}" &&
+        if ! { sudo mkdir -p "${_yp_dropin%/*}" &&
             printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s" "NO_PROXY=localhost,127.0.0.1"\n' \
                 "$_yp_url" "$_yp_url" | sudo tee "$_yp_dropin" >/dev/null &&
-            sudo systemctl daemon-reload && sudo systemctl restart docker || {
+            sudo systemctl daemon-reload && sudo systemctl restart docker; }; then
+            # Back to how it was; if even that fails, exit tries again.
+            _yp_docker_on=1
+            sudo rm -f "$_yp_dropin" || return 1
             _yp_cache_restore
-            sudo rm -f "$_yp_dropin"
-            sudo systemctl daemon-reload
-            sudo systemctl restart docker
+            [ "$?" = 2 ] && return 1
+            sudo systemctl daemon-reload && sudo systemctl restart docker || {
+                echo "docker-proxy-on: docker did not restart, also with its config back as it was" >&2
+                return 1
+            }
+            _yp_docker_on=0
             echo "docker-proxy-on: docker did not restart with the proxy; its config is back as it was" >&2
             return 1
-        }
+        fi
         _yp_docker_on=1
         if [ "$cached" = 1 ]; then
             printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy, and Docker Hub pulls the cache on @ORIGIN@; docker-proxy-off (or exit) undoes it\n'
@@ -128,15 +167,24 @@ print(json.dumps(d, indent=2))' "$2"
             echo "docker-proxy-off: the docker daemon has no yuppssh proxy" >&2
             return 1
         fi
-        sudo rm -f "$_yp_dropin"
+        # Nothing restarts until both are undone: docker would come up with
+        # half of it, or not at all. On a failure exit tries again.
+        if ! sudo rm -f "$_yp_dropin"; then
+            echo "docker-proxy-off: could not remove $_yp_dropin" >&2
+            return 1
+        fi
         _yp_cache_restore
+        if [ "$?" = 2 ]; then
+            echo "docker-proxy-off: could not put back $_yp_json; docker left running as it is" >&2
+            return 1
+        fi
         sudo systemctl daemon-reload && sudo systemctl restart docker || return
         _yp_docker_on=0
         printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy and cache removed\n'
     }
-    # Undo what this shell did, and a cache left by a dropped session; a
-    # drop-in written by hand (yuppssh-share's hints) stays.
-    trap '{ [ "$_yp_docker_on" = 1 ] || [ -e "$_yp_backup" ]; } && docker-proxy-off' EXIT
+    # Undo what this shell did. A backup from another session is left alone:
+    # that session may still be up; the next docker-proxy-on recovers it.
+    trap '[ "$_yp_docker_on" = 1 ] && docker-proxy-off' EXIT
     if [ -n "$_yp_cache_port" ]; then
         _yp_docker="docker-proxy-on (proxy and Docker Hub cache via @ORIGIN@; restarts docker and its containers; undone on exit)"
     else

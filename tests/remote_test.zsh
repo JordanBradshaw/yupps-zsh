@@ -630,6 +630,15 @@ test_share_starts_proxy_and_reverse_forward() {
   kill $pid
 }
 
+test_share_ignores_ambient_cache_fwd() {
+  load_conf --no-stubs
+  stub_share
+  cache_fwd=(-R bogus)
+  yuppssh-share box >/dev/null
+  kill $(<$SANDBOX/yuppssh-share-3128.pid) 2>/dev/null
+  [[ ${${(f)"$(<$SANDBOX/ssh.log)"}[-1]} != *bogus* ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
 test_share_kill_stops_forward_and_proxy() {
   load_conf --no-stubs
   stub_share
@@ -844,7 +853,7 @@ exit 0'
   stub_cmd dockerd 'case "$*" in --help) echo "  --validate   Validate daemon configuration and exit" ;;
 *--validate*) [ ! -e '$SANDBOX'/validate-fails ] ;; esac'
   local t
-  for t in cp tee python3 jq; do
+  for t in cp mv tee python3 jq; do
     [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
   done
   /bin/mkdir -p $SANDBOX/etc
@@ -1001,6 +1010,78 @@ test_docker_exit_leaves_foreign_dropin() {
   [[ -e $YUPPSSH_DOCKER_DROPIN ]] || fail "removed a drop-in this shell did not write"
 }
 
+# stub_cp_fails PATTERN: cp, while $SANDBOX/cp-fails exists, fails once on a
+# target matching PATTERN after writing part of it (a full disk).
+stub_cp_fails() {
+  stub_cmd cp 'for a; do last=$a; done
+case "$last" in '"$1"') [ -e '$SANDBOX'/cp-fails ] && { /bin/rm -f '$SANDBOX'/cp-fails; printf partial > "$last"; exit 1; } ;; esac
+exec /usr/bin/cp "$@"'
+}
+
+test_docker_on_backup_failure_keeps_original() {
+  load_conf --no-stubs
+  stub_docker_cache
+  stub_cp_fails '*.yuppssh-proxy*'
+  : >| $SANDBOX/cp-fails
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original kept"
+  [[ -z $(print $SANDBOX/etc/*yuppssh-proxy*(N)) ]] || fail "backup files left: $(print $SANDBOX/etc/*)"
+  [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted: $(<$SANDBOX/systemctl.log)"
+}
+
+test_docker_off_reports_restore_failure() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  stub_cp_fails '*daemon.json*'
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON
+  local out=$(cache_session docker-proxy-on ": > $SANDBOX/cp-fails" docker-proxy-off)
+  [[ $out == *rc3=1* ]] || fail "status: $out"
+  [[ $out == *"docker-proxy-off: could not put back"* ]] || fail "message: $out"
+  [[ ${out%%rc3=*} != *"proxy and cache removed"* ]] || fail "claimed success: $out"
+  assert_eq "$(<$YUPPSSH_DOCKER_JSON)" '{"debug":true}' "restored by exit"
+  [[ ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup left"
+}
+
+test_docker_exit_leaves_other_sessions_backup() {
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  cache_session true >/dev/null
+  assert_eq "$(<$YUPPSSH_DOCKER_JSON)" '{"registry-mirrors":["http://127.0.0.1:3130"]}' "other session's config"
+  [[ -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "backup removed"
+  [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted: $(<$SANDBOX/systemctl.log)"
+}
+
+test_docker_on_creates_etc_docker() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  export YUPPSSH_DOCKER_JSON=$SANDBOX/etc/docker/daemon.json
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(json_mirrors $SANDBOX/snap.1)" "http://127.0.0.1:3130|" mirrors
+  [[ ! -e $YUPPSSH_DOCKER_JSON && ! -e $YUPPSSH_DOCKER_JSON.yuppssh-proxy ]] || fail "left files"
+}
+
+test_docker_on_stale_then_failure_resets_docker() {
+  need_python3
+  load_conf --no-stubs
+  stub_docker_cache
+  print -r -- '{"debug":true}' >| $YUPPSSH_DOCKER_JSON.yuppssh-proxy
+  print -r -- '{"debug":true,"registry-mirrors":["http://127.0.0.1:3130"]}' >| $YUPPSSH_DOCKER_JSON
+  print -r -- '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  : >| $SANDBOX/validate-fails
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  assert_eq "$(<$SANDBOX/snap.1)" '{"debug":true}' "original back"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "stale drop-in left"
+  [[ $(<$SANDBOX/systemctl.log) == *"restart docker"* ]] || fail "docker not restarted off the stale config"
+}
+
 # _zc_yuppssh_zot: zot's stub logs its arguments and stays up like the real
 # one; kill_zot stops the pidfile's process.
 stub_zot() {
@@ -1039,6 +1120,7 @@ test_zot_starts_and_writes_pidfile() {
   local pid=$(<$SANDBOX/yuppssh-zot.pid)
   kill -0 $pid 2>/dev/null || fail "pid $pid not running"
   kill_zot
+  assert_eq "$(<$SANDBOX/yuppssh-zot.port)" 5050 "port file"
 }
 
 test_zot_reuses_running() {
@@ -1052,6 +1134,17 @@ test_zot_reuses_running() {
   assert_eq "$REPLY" 5050 port
   kill_zot
   [[ ! -e $SANDBOX/zot-ran ]] || fail "started a second zot"
+}
+
+test_zot_reuse_reports_running_port() {
+  load_conf --no-stubs
+  stub_zot
+  /bin/sleep 30 &!
+  print $! >| $SANDBOX/yuppssh-zot.pid
+  print 5050 >| $SANDBOX/yuppssh-zot.port
+  YUPPSSH_ZOT_PORT=6000 _zc_yuppssh_zot yuppssh-proxy-shell
+  kill_zot
+  assert_eq "$REPLY" 5050 "the running zot's port"
 }
 
 test_zot_port_env() {

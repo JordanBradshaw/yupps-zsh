@@ -492,7 +492,7 @@ function yuppssh-share() {
         pid=$REPLY
     fi
     command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
+        -R 127.0.0.1:$port:127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
         kill $pid 2>/dev/null
         zmodload -F zsh/files b:zf_rm
         zf_rm -f -- $pidfile
@@ -542,12 +542,16 @@ function _zc_yuppssh_zot_config() {
 ##? _zc_yuppssh_zot NAME - start zot (a Docker Hub cache, see _zc_yuppssh_zot_config) unless it is running; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
 function _zc_yuppssh_zot() {
     local port=${YUPPSSH_ZOT_PORT:-5050} pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.pid
+    local portfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.port running
     local dir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh
     if [[ $port != <1-65535> ]]; then
         print -u2 "$1: YUPPSSH_ZOT_PORT=$port is not a port; docker cache off"
         return 1
     fi
+    # A running zot keeps the port it started on.
     if _zc_yuppssh_pid $pidfile >/dev/null; then
+        { running=$(<$portfile) } 2>/dev/null
+        [[ $running == <1-65535> ]] && port=$running
         REPLY=$port
         return 0
     fi
@@ -561,10 +565,11 @@ function _zc_yuppssh_zot() {
     command zot serve $dir/zot.json </dev/null >/dev/null 2>&1 &!
     local pid=$!
     print -r -- $pid >| $pidfile
+    print -r -- $port >| $portfile
     zmodload zsh/zselect
     zselect -t 30
     if ! kill -0 $pid 2>/dev/null; then
-        zf_rm -f -- $pidfile
+        zf_rm -f -- $pidfile $portfile
         print -u2 "$1: zot failed to listen on 127.0.0.1:$port (port in use? see $dir/zot.log; YUPPSSH_ZOT_PORT moves it); docker cache off"
         return 1
     fi
