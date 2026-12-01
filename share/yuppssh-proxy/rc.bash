@@ -30,13 +30,6 @@ _yp_shipped="@SHIPPED@"
 if [ -d "$_yp_dir/tools/bin" ]; then
     PATH=$_yp_dir/bin:$_yp_dir/tools/bin:${PATH#"$_yp_dir/bin:"}
 fi
-if [ -e "$_yp_dir/tools/bin/git" ] && [ -z "${GIT_SSL_CAINFO:-}" ]; then
-    for _yp_f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
-        [ -e "$_yp_f" ] && break
-        _yp_f=$_yp_dir/tools/share/yuppssh/cacert.pem
-    done
-    export GIT_SSL_CAINFO=$_yp_f
-fi
 alias sudo='sudo '
 _yp_tools=
 for _yp_f in "$_yp_dir"/bin/*; do

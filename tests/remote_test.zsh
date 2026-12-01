@@ -732,6 +732,8 @@ for a; do i=$((i+1)); if [ $i -lt $n ]; then args="$args $a"; else last=$a; fi; 
 echo "${args# }" > '$SANDBOX'/ssh.log
 echo "${args# }" >> '$SANDBOX'/ssh-all.log
 case " $args " in *" -R "*) [ -e '$SANDBOX'/shell-fails ] && exit 255 ;; esac
+case "$last" in *"uname -m"*) if [ -e '$SANDBOX'/probe-fails ]; then exit 255; fi
+  [ -e '$SANDBOX'/ssh-skip ] && printf "arch x86_64\nmissing\nexec yes\ntar yes\ngzip yes\n" && exit 0 ;; esac
 [ -e '$SANDBOX'/ssh-skip ] && exit ${SSH_STATUS:-0}
 HOME='$SANDBOX'/remote /bin/sh -c "$last"'
   stub_cmd sudo 'exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "$@"'
@@ -808,7 +810,7 @@ stub_ship_tools() {
       /bin/chmod 755 $d/make
       REPLY=$d/make
     else
-      print -r -- $'#!/bin/sh\necho "fake git $*"' >| $d/gitroot/bin/git
+      print -r -- $'#!/bin/sh\necho "fake git $* CA=${GIT_SSL_CAINFO:-}"' >| $d/gitroot/bin/git
       /bin/chmod 755 $d/gitroot/bin/git
       print cert >| $d/gitroot/share/yuppssh/cacert.pem
       /bin/tar -C $d/gitroot -czf $d/git.tar.gz ./bin ./share
@@ -825,20 +827,20 @@ test_proxy_shell_ships_missing_tools() {
   stub_proxy_shell
   stub_ship_tools
   /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  stub_cmd sudo 'exec env -u http_proxy -u https_proxy -u GIT_SSL_CAINFO PATH='$STUB_BIN' "$@"'
   local out
-  out=$(print -l make 'git --version' 'sudo git --version' 'echo "CA=$GIT_SSL_CAINFO"' \
+  out=$(print -l make 'git --version' 'sudo git --version' \
     'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
   [[ $out == *"shipped: git, make (this session only)"* ]] || fail "banner: $out"
   [[ $out == *"fake make"* ]] || fail "make: $out"
-  [[ $out == *"[yuppssh-proxy] git via https_proxy="*$'\n'"fake git --version"* ]] || fail "git: $out"
-  [[ $out == *"fake git --version"*"fake git --version"* ]] || fail "sudo git: $out"
   local d=${${(M)${(f)out}:#DIR=*}#DIR=} ca=
   local f
   for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
     [[ -e $f ]] && { ca=$f; break }
   done
   [[ -n $ca ]] || ca=$d/tools/share/yuppssh/cacert.pem
-  [[ $out == *"CA=$ca"$'\n'* ]] || fail "CA (want $ca): $out"
+  [[ $out == *"[yuppssh-proxy] git via https_proxy="*$'\n'"fake git --version CA=$ca"$'\n'* ]] || fail "git: $out"
+  [[ ${(S)out/*"fake git --version CA=$ca"$'\n'/} == *"fake git --version CA=$ca"$'\n'* ]] || fail "sudo git (want CA=$ca): $out"
   [[ $d == /tmp/yuppssh-proxy.* ]] || fail "dir: [$d]"
   [[ ! -e $d ]] || { /bin/rm -rf $d; fail "temp dir left" }
   local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
@@ -902,7 +904,7 @@ test_proxy_shell_upload_fails_still_starts() {
   stub_proxy_shell
   stub_ship_tools
   /bin/rm -f $STUB_BIN/git $STUB_BIN/make
-  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) exit 1 ;; esac; exec /bin/tar "$@"'
+  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) echo "$*" >> '$SANDBOX'/tar-dirs; exit 1 ;; esac; exec /bin/tar "$@"'
   local out err
   out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
   err=$(<$SANDBOX/err)
@@ -910,8 +912,9 @@ test_proxy_shell_upload_fails_still_starts() {
   local d=${${(M)${(f)out}:#DIR=*}#DIR=}
   [[ $d == /tmp/yuppssh-proxy.* && $out != *"shipped:"* ]] || fail "out: $out"
   [[ ! -e $d ]] || { /bin/rm -rf $d; fail "shell dir left" }
-  local -a left=(/tmp/yuppssh-proxy.*(N))
-  (( ! ${#left} )) || { /bin/rm -rf $left; fail "left: $left" }
+  local up=${${(M)${(s: :)"$(<$SANDBOX/tar-dirs)"}:#/tmp/yuppssh-proxy.*}[1]}
+  [[ -n $up ]] || fail "no upload dir seen"
+  [[ ! -e $up ]] || { /bin/rm -rf $up; fail "upload dir left: $up" }
 }
 
 test_proxy_shell_shell_fails_removes_shipped_dir() {
@@ -919,14 +922,54 @@ test_proxy_shell_shell_fails_removes_shipped_dir() {
   stub_proxy_shell
   stub_ship_tools
   /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) echo "$*" >> '$SANDBOX'/tar-dirs ;; esac; exec /bin/tar "$@"'
   : >| $SANDBOX/shell-fails
   yuppssh-proxy-shell box </dev/null >/dev/null 2>&1
   assert_eq $? 255 status
   local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
   assert_eq ${#calls} 4 "ssh calls"
   [[ $calls[1] != *-R* && $calls[3] == *-R* ]] || fail "calls: $calls"
-  local -a left=(/tmp/yuppssh-proxy.*(N))
-  (( ! ${#left} )) || { /bin/rm -rf $left; fail "shipped dir left: $left" }
+  local up=${${(M)${(s: :)"$(<$SANDBOX/tar-dirs)"}:#/tmp/yuppssh-proxy.*}[1]}
+  [[ -n $up ]] || fail "no upload dir seen"
+  [[ ! -e $up ]] || { /bin/rm -rf $up; fail "shipped dir left: $up" }
+}
+
+test_proxy_shell_aux_ssh_calls_disable_forwarding() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  print exit | yuppssh-proxy-shell box -A -R 1:1:1 >/dev/null 2>&1
+  local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
+  local c
+  for c in $calls[1,2]; do
+    [[ $c == *"-o ForwardAgent=no -o ClearAllForwardings=yes -A -R 1:1:1 -a box"* ]] || fail "call: $c"
+  done
+  [[ $calls[3] == "-A -t "* ]] || fail "shell call: $calls[3]"
+}
+
+test_proxy_shell_probe_failure_warns_and_starts() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  : >| $SANDBOX/probe-fails
+  local out err
+  out=$(print exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
+  err=$(<$SANDBOX/err)
+  [[ $err == *"not shipping tools: could not probe box"* ]] || fail "stderr: $err"
+  [[ $out == *"this shell reaches the internet"* ]] || fail "no shell: $out"
+}
+
+test_proxy_shell_login_noise_does_not_break_upload() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) echo "$*" >> '$SANDBOX'/tar-dirs; echo "Welcome to the host" ;; esac; exec /bin/tar "$@"'
+  local out
+  out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"shipped: git, make"* ]] || fail "out: $out"
+  local d=${${(M)${(f)out}:#DIR=*}#DIR=}
+  [[ $d == /tmp/yuppssh-proxy.* && ! -e $d ]] || { /bin/rm -rf $d; fail "dir: $d" }
 }
 
 test_proxy_shell_docker_needs_docker_proxy_on() {

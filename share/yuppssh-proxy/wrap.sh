@@ -36,4 +36,16 @@ if [ -t 2 ]; then
     c=$(printf '\033[1;33m') n=$(printf '\033[0m')
 fi
 printf '%s[yuppssh-proxy]%s %s via %s\n' "$c" "$n" "$tool" "$note" >&2
+# A shipped tool is the sibling tools/bin/TOOL, whatever PATH sudo left.
+shipped=${dir%/bin}/tools/bin/$tool
+if [ -x "$shipped" ]; then
+    if [ "$tool" = git ] && [ -z "${GIT_SSL_CAINFO:-}" ]; then
+        GIT_SSL_CAINFO=${dir%/bin}/tools/share/yuppssh/cacert.pem
+        for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+            [ -e "$f" ] && { GIT_SSL_CAINFO=$f; break; }
+        done
+        export GIT_SSL_CAINFO
+    fi
+    exec "$shipped" "$@"
+fi
 exec "$tool" "$@"

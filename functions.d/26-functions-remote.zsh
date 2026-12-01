@@ -619,16 +619,15 @@ if command -v git >/dev/null 2>&1; then
     e=$(git --exec-path 2>/dev/null)
     [ -x "$e/git-remote-https" ] || echo "shadow git"
 fi
-f=$(mktemp /tmp/yuppssh-exec.XXXXXX) && {
-    printf "#!/bin/sh\nexit 0\n" >"$f"
-    chmod 700 "$f"
-    if "$f" >/dev/null 2>&1; then echo "exec yes"; else echo "exec no"; fi
-    rm -f "$f"
+x=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) && {
+    trap '\''rm -rf "$x"'\'' EXIT HUP INT TERM
+    printf "#!/bin/sh\nexit 0\n" >"$x/t" && chmod 700 "$x/t"
+    if "$x/t" >/dev/null 2>&1; then echo "exec yes"; else echo "exec no"; fi
 } || echo "exec no"
 for t in tar gzip; do
     if command -v "$t" >/dev/null 2>&1; then echo "$t yes"; else echo "$t no"; fi
 done'
-    REPLY=$(command ssh "$@" $host "sh -c ${(qq)script}" </dev/null)
+    REPLY=$(command ssh -o ForwardAgent=no -o ClearAllForwardings=yes "$@" -a $host "sh -c ${(qq)script}" </dev/null)
 }
 
 ##? _zc_yuppssh_stage STAGE NAME FILE - add the cached static NAME (make or git) in FILE to STAGE/tools
@@ -686,8 +685,13 @@ function _zc_yuppssh_ship() {
     [[ $p[gzip] == yes ]] && z=z
     # Run by sh on HOST: unpack the stream into a new temp dir and print it.
     local unpack='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
-if tar -x@Z@f - -C "$d"; then echo "$d"; else rm -rf "$d"; exit 1; fi'
-    stage=$(command mktemp -d "${TMPDIR:-/tmp}/yuppssh-stage.XXXXXX") || return 0
+if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir $d"; else rm -rf "$d"; exit 1; fi'
+    stage=$(command mktemp -d "${TMPDIR:-/tmp}/yuppssh-stage.XXXXXX") || {
+        print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)ok}: could not make a staging dir"
+        return 0
+    }
+    local out rline
+    local -a st
     {
         for i in {1..$#ok}; do
             _zc_yuppssh_stage $stage $ok[i] $files[i] || {
@@ -695,10 +699,20 @@ if tar -x@Z@f - -C "$d"; then echo "$d"; else rm -rf "$d"; exit 1; fi'
                 return 0
             }
         done
-        d=$(command tar -C $stage -c${z}f - tools |
-            command ssh "$@" $host "sh -c ${(qq)${unpack//@Z@/$z}}") || d=
+        command tar -C $stage -c${z}f - tools |
+            command ssh -o ForwardAgent=no -o ClearAllForwardings=yes "$@" -a $host "sh -c ${(qq)${unpack//@Z@/$z}}" >| $stage.out
+        st=(${pipestatus})
+        out=$(<$stage.out)
+        d=
+        for rline in ${(f)out}; do
+            [[ $rline == "yuppssh-dir /tmp/yuppssh-proxy."[A-Za-z0-9]* && ${rline#"yuppssh-dir /tmp/"} != *[^A-Za-z0-9._-]* ]] && d=${rline#yuppssh-dir }
+        done
+        if [[ -n $d ]] && (( st[1] || st[2] )); then
+            command ssh -o ForwardAgent=no -o ClearAllForwardings=yes "$@" -a $host "rm -rf ${(q)d}" </dev/null >/dev/null 2>&1
+            d=
+        fi
     } always {
-        zf_rm -rf -- $stage
+        zf_rm -rf -- $stage $stage.out
     }
     if [[ -z $d ]]; then
         print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)ok}: the upload failed"
@@ -844,7 +858,7 @@ bash --rcfile "$d/rc" -i'
         -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     if (( status_ == 255 )) && [[ -n $shipdir ]]; then
-        command ssh ${opts[-i]:+-i} ${opts[-i]} "$@" $host "rm -rf ${(q)shipdir}" </dev/null >/dev/null 2>&1
+        command ssh -o ForwardAgent=no -o ClearAllForwardings=yes ${opts[-i]:+-i} ${opts[-i]} "$@" -a $host "rm -rf ${(q)shipdir}" </dev/null >/dev/null 2>&1
     fi
     kill $pid 2>/dev/null
     zf_rm -f -- $pidfile
