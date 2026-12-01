@@ -1811,6 +1811,7 @@ stub_recipe() {
   print -r -- "#!/bin/sh
 $2" >| $SANDBOX/deploy/portable/static/$name.sh
   /bin/chmod +x $SANDBOX/deploy/portable/static/$name.sh
+  [[ -e $SANDBOX/deploy/portable/static/make.sh ]] || : >| $SANDBOX/deploy/portable/static/make.sh
   export ZSSH_DEPLOY=$SANDBOX/deploy YUPPSSH_TOOLS_CACHE=$SANDBOX/cache
 }
 

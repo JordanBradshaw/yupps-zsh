@@ -574,7 +574,7 @@ function _zc_yuppssh_tool() {
     local file=$name
     [[ $name == git ]] && file=git.tar.gz
     local dir=${YUPPSSH_TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/yuppssh/tools}/$arch
-    if [[ -s $dir/$file ]]; then
+    if [[ -e $dir/$file ]]; then
         REPLY=$dir/$file
         return 0
     fi
