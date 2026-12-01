@@ -161,6 +161,8 @@ print(json.dumps(d, indent=2))' "$2"
         else
             printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
         fi
+        printf '  private registry login (this session only): %s\n' \
+            "printf '%s' \"\$TOKEN\" | docker login <registry>.azurecr.io -u <token-name> --password-stdin"
     }
     docker-proxy-off() {
         if [ ! -e "$_yp_dropin" ] && [ ! -e "$_yp_backup" ]; then

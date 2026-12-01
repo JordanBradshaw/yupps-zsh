@@ -922,6 +922,15 @@ cache_session() {
   print -l -- $lines exit | yuppssh-proxy-shell box 2>&1
 }
 
+test_docker_on_shows_registry_login() {
+  load_conf --no-stubs
+  stub_docker_cache
+  function _zc_yuppssh_zot() { return 1 }
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "status: $out"
+  [[ $out == *"private registry login (this session only): printf '%s' \"\$TOKEN\" | docker login <registry>.azurecr.io -u <token-name> --password-stdin"* ]] || fail "hint: $out"
+}
+
 test_docker_on_creates_json_when_absent() {
   need_python3
   load_conf --no-stubs
