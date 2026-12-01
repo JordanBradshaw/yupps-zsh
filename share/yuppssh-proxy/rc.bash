@@ -9,6 +9,8 @@ export http_proxy=$_yp_url https_proxy=$_yp_url HTTP_PROXY=$_yp_url HTTPS_PROXY=
 export all_proxy=socks5h://127.0.0.1:$_yp_port ALL_PROXY=socks5h://127.0.0.1:$_yp_port
 export no_proxy=localhost,127.0.0.1 NO_PROXY=localhost,127.0.0.1
 export YUPPSSH_PROXY=$_yp_url
+# The port of the Docker Hub cache on @ORIGIN@, forwarded here; empty without one.
+_yp_cache_port=@CACHE@
 
 # git over ssh: OpenBSD nc speaks SOCKS5 (-X 5); socat SOCKS4A.
 if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -- '-X proto'; then
@@ -53,7 +55,11 @@ if command -v docker >/dev/null 2>&1; then
         printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy removed\n'
     }
     trap '[ "$_yp_docker_on" = 1 ] && docker-proxy-off' EXIT
-    _yp_docker="docker-proxy-on (restarts docker and its containers; undone on exit)"
+    if [ -n "$_yp_cache_port" ]; then
+        _yp_docker="docker-proxy-on (proxy and Docker Hub cache via @ORIGIN@; restarts docker and its containers; undone on exit)"
+    else
+        _yp_docker="docker-proxy-on (restarts docker and its containers; undone on exit)"
+    fi
     _yp_has_docker=1
 else
     _yp_docker="no docker here"
@@ -65,6 +71,13 @@ yuppssh-proxy() {
     printf '  anything reading http_proxy/https_proxy/all_proxy (not under sudo; use sudo -E)\n'
     printf '  git over ssh: %s\n' "$_yp_git_ssh"
     printf '  docker pull: %s\n' "$_yp_docker"
+    if [ -n "$_yp_has_docker" ]; then
+        if [ -n "$_yp_cache_port" ]; then
+            printf '  docker cache: Docker Hub via zot on @ORIGIN@ (127.0.0.1:%s)\n' "$_yp_cache_port"
+        else
+            printf '  docker cache: off (no zot on @ORIGIN@)\n'
+        fi
+    fi
     _yp_clock
     printf '  commands here: yuppssh-time (set the clock from @ORIGIN@)%s, yuppssh-proxy (this again)\n' \
         "${_yp_has_docker:+, docker-proxy-on/off}"

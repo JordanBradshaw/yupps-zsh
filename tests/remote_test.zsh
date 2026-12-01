@@ -717,10 +717,11 @@ test_proxy_shell_ssh_args_and_gost() {
   load_conf --no-stubs
   stub_proxy_shell
   : >| $SANDBOX/ssh-skip
+  function _zc_yuppssh_zot() { REPLY=5050 }
   SSH_STATUS=3 yuppssh-proxy-shell me@box -J jump >/dev/null
   assert_eq $? 3 "ssh's status"
   assert_eq "$(<$SANDBOX/ssh.log)" \
-    "-t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -J jump me@box" ssh
+    "-t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 -R 127.0.0.1:3130:127.0.0.1:5050 -J jump me@box" ssh
   assert_eq "$(<$SANDBOX/gost.log)" "-L auto://127.0.0.1:3129" gost
   [[ ! -e $SANDBOX/yuppssh-proxy-shell-3129.pid ]] || fail "pidfile left"
 }
@@ -787,6 +788,47 @@ test_proxy_shell_usage_and_missing_gost() {
   yuppssh-proxy-shell 2>/dev/null; assert_eq $? 2 "no host"
   yuppssh-proxy-shell -p x box 2>/dev/null; assert_eq $? 2 "bad port"
   yuppssh-proxy-shell box 2>/dev/null; assert_eq $? 127 "no gost"
+}
+
+test_proxy_shell_without_zot_has_one_forward() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_cmd docker 'echo "docker $*"'
+  function _zc_yuppssh_zot() { return 1 }
+  local out=$(print exit | yuppssh-proxy-shell box 2>&1)
+  local args=$(<$SANDBOX/ssh.log)
+  [[ $args == *"-R 127.0.0.1:3129:127.0.0.1:3129 box" ]] || fail "args: $args"
+  [[ $out == *"docker cache: off (no zot on "* ]] || fail "banner: $out"
+  [[ $out == *"docker pull: docker-proxy-on (restarts docker"* ]] || fail "docker line: $out"
+}
+
+test_proxy_shell_port_moves_cache_port() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  : >| $SANDBOX/ssh-skip
+  function _zc_yuppssh_zot() { REPLY=5050 }
+  yuppssh-proxy-shell -p 4000 box >/dev/null
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 -R 127.0.0.1:4001:127.0.0.1:5050 box" ]] || fail "args: $(<$SANDBOX/ssh.log)"
+}
+
+test_proxy_shell_top_port_has_no_cache() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  : >| $SANDBOX/ssh-skip
+  function _zc_yuppssh_zot() { REPLY=5050 }
+  yuppssh-proxy-shell -p 65535 box >/dev/null
+  [[ $(<$SANDBOX/ssh.log) != *5050* ]] || fail "args: $(<$SANDBOX/ssh.log)"
+}
+
+test_proxy_shell_docker_banner_mentions_cache() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_cmd docker 'echo "docker $*"'
+  function _zc_yuppssh_zot() { REPLY=5050 }
+  local out=$(print -l 'docker pull x' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"docker pull: docker-proxy-on (proxy and Docker Hub cache via"* ]] || fail "banner: $out"
+  [[ $out == *"docker cache: Docker Hub via zot on "*" (127.0.0.1:3130)"* ]] || fail "cache line: $out"
+  [[ $out == *"[yuppssh-proxy] docker via nothing: the daemon pulls; run docker-proxy-on first"* ]] || fail "note: $out"
 }
 
 # _zc_yuppssh_zot: zot's stub logs its arguments and stays up like the real

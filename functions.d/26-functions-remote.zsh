@@ -492,7 +492,7 @@ function yuppssh-share() {
         pid=$REPLY
     fi
     command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
+        -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
         kill $pid 2>/dev/null
         zmodload -F zsh/files b:zf_rm
         zf_rm -f -- $pidfile
@@ -582,6 +582,9 @@ function _zc_yuppssh_zot() {
 ##? pull (a systemd drop-in, undone on exit); a [yuppssh-proxy] prompt and a
 ##? banner (`yuppssh-proxy` prints it again). Nothing stays on HOST: the files
 ##? are in a temp dir removed on exit. Needs gost here, bash on HOST.
+##? With zot here, docker-proxy-on also makes HOST's docker pull Docker Hub
+##? images through a cache here (zot on 127.0.0.1:${YUPPSSH_ZOT_PORT:-5050},
+##? left running for later shells; on HOST it is PORT+1).
 ##? SSH_ARGS go to ssh before HOST, e.g. -A to use this machine's keys for git.
 function yuppssh-proxy-shell() {
     emulate -L zsh
@@ -607,6 +610,18 @@ function yuppssh-proxy-shell() {
     }
     zmodload -F zsh/datetime p:EPOCHSECONDS
     rc=${${${rc//@PORT@/$port}//@ORIGIN@/${HOST%%.*}}//@NOW@/$EPOCHSECONDS} wrap=${wrap//@PORT@/$port}
+    local pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-proxy-shell-$port.pid pid
+    _zc_yuppssh_gost $0 $port $pidfile || return 1
+    pid=$REPLY
+    # The Docker Hub cache: HOST's PORT+1 forwards to zot here. Without zot
+    # (or a port left for it) the shell still works, without the cache.
+    local cache= zot_port
+    local -a cache_fwd
+    if (( port < 65535 )) && _zc_yuppssh_zot $0; then
+        zot_port=$REPLY cache=$(( port + 1 ))
+        cache_fwd=(-R 127.0.0.1:$cache:127.0.0.1:$zot_port)
+    fi
+    rc=${rc//@CACHE@/$cache} wrap=${wrap//@CACHE@/$cache}
     # Run by sh on HOST: the files in a temp dir, links for the tools HOST
     # has, then the shell; the dir goes when it ends, however it ends.
     local remote='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
@@ -620,16 +635,12 @@ for t in apt apt-get git curl wget pip pip3 podman docker; do
 done
 command -v bash >/dev/null 2>&1 || { echo "yuppssh-proxy-shell: no bash here" >&2; exit 1; }
 bash --rcfile "$d/rc" -i'
-
-    local pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-proxy-shell-$port.pid pid
-    _zc_yuppssh_gost $0 $port $pidfile || return 1
-    pid=$REPLY
     print -r -- "yuppssh-proxy-shell: shell on $host with internet through this machine (127.0.0.1:$port); exit it to close the proxy"
     integer status_
     # Its own connection: on a shared one (ControlMaster) the -R forward
     # would outlive this shell.
     command ssh -t -o ControlPath=none -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
+        -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     kill $pid 2>/dev/null
     zmodload -F zsh/files b:zf_rm

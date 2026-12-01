@@ -5,13 +5,16 @@
 tool=${0##*/} dir=${0%/*}
 PATH=$(printf '%s' ":$PATH:" | sed "s|:$dir:|:|g; s|^:||; s|:\$||")
 url=http://127.0.0.1:@PORT@
-dropin=/etc/systemd/system/docker.service.d/yuppssh-proxy.conf
+dropin=${YUPPSSH_DOCKER_DROPIN:-/etc/systemd/system/docker.service.d/yuppssh-proxy.conf}
+backup=${YUPPSSH_DOCKER_JSON:-/etc/docker/daemon.json}.yuppssh-proxy
 case $tool in
     apt | apt-get)
         note="its proxy options ($url)"
         set -- -o "Acquire::http::Proxy=$url" -o "Acquire::https::Proxy=$url" "$@" ;;
     docker)
-        if [ -e "$dropin" ]; then
+        if [ -e "$dropin" ] && [ -e "$backup" ]; then
+            note="the docker daemon's proxy and Docker Hub cache (docker-proxy-off undoes them)"
+        elif [ -e "$dropin" ]; then
             note="the docker daemon's proxy (docker-proxy-off undoes it)"
         else
             note="nothing: the daemon pulls; run docker-proxy-on first"
