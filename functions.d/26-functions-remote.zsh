@@ -607,6 +607,108 @@ function _zc_yuppssh_tool() {
     }
 }
 
+##? _zc_yuppssh_probe HOST SSH_OPTS... - ask HOST (with sh) for its arch, the tools it lacks, a git without https, and whether /tmp runs files, tar and gzip; $REPLY is the lines
+function _zc_yuppssh_probe() {
+    local host=$1 script
+    shift
+    script='echo "arch $(uname -m)"
+m=
+for t in git make; do command -v "$t" >/dev/null 2>&1 || m="$m $t"; done
+echo "missing$m"
+if command -v git >/dev/null 2>&1; then
+    e=$(git --exec-path 2>/dev/null)
+    [ -x "$e/git-remote-https" ] || echo "shadow git"
+fi
+f=$(mktemp /tmp/yuppssh-exec.XXXXXX) && {
+    printf "#!/bin/sh\nexit 0\n" >"$f"
+    chmod 700 "$f"
+    if "$f" >/dev/null 2>&1; then echo "exec yes"; else echo "exec no"; fi
+    rm -f "$f"
+} || echo "exec no"
+for t in tar gzip; do
+    if command -v "$t" >/dev/null 2>&1; then echo "$t yes"; else echo "$t no"; fi
+done'
+    REPLY=$(command ssh "$@" $host "sh -c ${(qq)script}" </dev/null)
+}
+
+##? _zc_yuppssh_stage STAGE NAME FILE - add the cached static NAME (make or git) in FILE to STAGE/tools
+function _zc_yuppssh_stage() {
+    emulate -L zsh
+    zmodload -F zsh/files b:zf_mkdir
+    zf_mkdir -p -- $1/tools/bin || return 1
+    if [[ $2 == make ]]; then
+        command cp -- $3 $1/tools/bin/make
+    else
+        command tar -C $1/tools -xf $3
+    fi
+}
+
+##? _zc_yuppssh_ship HOST SSH_OPTS... - upload the static git and make that HOST lacks (or a git without https) to a temp dir there; $REPLY is that dir (empty: nothing shipped), $reply the names, _zc_yuppssh_shadow=1 when git replaces one without https. Never fails
+function _zc_yuppssh_ship() {
+    emulate -L zsh
+    zmodload -F zsh/files b:zf_rm
+    local host=$1 line n stage d i z=
+    shift
+    local -a w names ok files
+    local -A p
+    typeset -g _zc_yuppssh_shadow=
+    REPLY= reply=()
+    if _zc_yuppssh_probe $host "$@"; then
+        for line in ${(f)REPLY}; do
+            w=(${=line})
+            p[$w[1]]=${w[2,-1]}
+        done
+    fi
+    REPLY=
+    if [[ -z $p[arch] || -z $p[exec] ]]; then
+        print -u2 "yuppssh-proxy-shell: not shipping tools: could not probe $host"
+        return 0
+    fi
+    [[ $p[missing] == *git* || -n $p[shadow] ]] && names+=git
+    [[ $p[missing] == *make* ]] && names+=make
+    (( $#names )) || return 0
+    if [[ $p[exec] != yes ]]; then
+        print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)names}: /tmp on $host is noexec"
+        return 0
+    elif [[ $p[tar] != yes ]]; then
+        print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)names}: $host has no tar"
+        return 0
+    fi
+    for n in $names; do
+        if _zc_yuppssh_tool $n $p[arch]; then
+            ok+=$n files+=$REPLY
+        else
+            print -u2 "yuppssh-proxy-shell: not shipping $n: $REPLY"
+        fi
+    done
+    REPLY=
+    (( $#ok )) || return 0
+    [[ $p[gzip] == yes ]] && z=z
+    # Run by sh on HOST: unpack the stream into a new temp dir and print it.
+    local unpack='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
+if tar -x@Z@f - -C "$d"; then echo "$d"; else rm -rf "$d"; exit 1; fi'
+    stage=$(command mktemp -d "${TMPDIR:-/tmp}/yuppssh-stage.XXXXXX") || return 0
+    {
+        for i in {1..$#ok}; do
+            _zc_yuppssh_stage $stage $ok[i] $files[i] || {
+                print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)ok}: could not unpack $ok[i]"
+                return 0
+            }
+        done
+        d=$(command tar -C $stage -c${z}f - tools |
+            command ssh "$@" $host "sh -c ${(qq)${unpack//@Z@/$z}}") || d=
+    } always {
+        zf_rm -rf -- $stage
+    }
+    if [[ -z $d ]]; then
+        print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)ok}: the upload failed"
+        return 0
+    fi
+    REPLY=$d reply=($ok)
+    [[ -n $p[shadow] && $ok[(Ie)git] -gt 0 ]] && _zc_yuppssh_shadow=1
+    return 0
+}
+
 ##? _zc_yuppssh_zot NAME - start zot (a Docker Hub cache, see _zc_yuppssh_zot_config) unless it is running; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
 function _zc_yuppssh_zot() {
     local port=${YUPPSSH_ZOT_PORT:-5050} pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.pid
@@ -661,7 +763,10 @@ function _zc_yuppssh_zot() {
 ##? docker login (e.g. to a private registry, pulled over the proxy) keeps its
 ##? credentials in the temp dir (DOCKER_CONFIG), so they go on exit.
 ##? The shell forwards your ssh agent (-A) so git over ssh can use your keys.
-##? SSH_ARGS go to ssh before HOST.
+##? SSH_ARGS go to ssh before HOST, after -A: pass -a to turn agent forwarding off.
+##? git or make missing on HOST (or a git without https) are shipped into the
+##? session dir from ~/.cache/yuppssh/tools/ARCH, built once with chezmoi-deploy;
+##? nothing stays on HOST.
 function yuppssh-proxy-shell() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
@@ -698,14 +803,34 @@ function yuppssh-proxy-shell() {
         cache_fwd=(-R 127.0.0.1:$cache:127.0.0.1:$zot_port)
     fi
     rc=${rc//@CACHE@/$cache} wrap=${wrap//@CACHE@/$cache}
+    # Ctrl-C while shipping (a build can take minutes) must not leave gost up.
+    local shipdir shipped= n
+    zmodload -F zsh/files b:zf_rm
+    {
+        _zc_yuppssh_ship $host ${opts[-i]:+-i} ${opts[-i]} "$@"
+        shipdir=$REPLY
+    } always {
+        if (( TRY_BLOCK_ERROR )); then
+            kill $pid 2>/dev/null
+            zf_rm -f -- $pidfile
+        fi
+    }
+    for n in $reply; do
+        [[ $n == git && -n $_zc_yuppssh_shadow ]] && n+=" (this host's has no https)"
+        shipped+=${shipped:+, }$n
+    done
+    rc=${rc//@SHIPPED@/$shipped}
+    local dline='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1'
+    [[ -n $shipdir ]] && dline="d=${(qq)shipdir}"
     # Run by sh on HOST: the files in a temp dir, links for the tools HOST
     # has, then the shell; the dir goes when it ends, however it ends.
-    local remote='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1
+    local remote=$dline'
 trap '\''rm -rf "$d"'\'' EXIT HUP INT TERM
 mkdir "$d/bin" "$d/docker" &&
 printf "%s\n" '${(qq)rc}' >"$d/rc" &&
 printf "%s\n" '${(qq)wrap}' >"$d/bin/.wrap" &&
 chmod 755 "$d/bin/.wrap" || exit 1
+if [ -d "$d/tools/bin" ]; then PATH="$d/tools/bin:$PATH"; export PATH; fi
 for t in apt apt-get git curl wget pip pip3 podman docker; do
     command -v "$t" >/dev/null 2>&1 && ln -s .wrap "$d/bin/$t"
 done
@@ -718,8 +843,10 @@ bash --rcfile "$d/rc" -i'
     command ssh -A -t -o ControlPath=none -o ExitOnForwardFailure=yes \
         -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
+    if (( status_ == 255 )) && [[ -n $shipdir ]]; then
+        command ssh ${opts[-i]:+-i} ${opts[-i]} "$@" $host "rm -rf ${(q)shipdir}" </dev/null >/dev/null 2>&1
+    fi
     kill $pid 2>/dev/null
-    zmodload -F zsh/files b:zf_rm
     zf_rm -f -- $pidfile
     print -r -- "yuppssh-proxy-shell: closed the proxy for $host"
     return status_

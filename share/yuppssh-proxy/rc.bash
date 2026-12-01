@@ -26,6 +26,17 @@ fi
 # Wrappers first on PATH, and as aliases so `sudo TOOL` uses them too (the
 # trailing space makes the word after sudo an alias).
 PATH=$_yp_dir/bin:$PATH
+_yp_shipped="@SHIPPED@"
+if [ -d "$_yp_dir/tools/bin" ]; then
+    PATH=$_yp_dir/bin:$_yp_dir/tools/bin:${PATH#"$_yp_dir/bin:"}
+fi
+if [ -e "$_yp_dir/tools/bin/git" ] && [ -z "${GIT_SSL_CAINFO:-}" ]; then
+    for _yp_f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+        [ -e "$_yp_f" ] && break
+        _yp_f=$_yp_dir/tools/share/yuppssh/cacert.pem
+    done
+    export GIT_SSL_CAINFO=$_yp_f
+fi
 alias sudo='sudo '
 _yp_tools=
 for _yp_f in "$_yp_dir"/bin/*; do
@@ -203,6 +214,7 @@ yuppssh-proxy() {
     printf '  anything reading http_proxy/https_proxy/all_proxy (not under sudo; use sudo -E)\n'
     printf '  git over ssh: %s\n' "$_yp_git_ssh"
     printf '  docker pull: %s\n' "$_yp_docker"
+    [ -n "$_yp_shipped" ] && printf '  shipped: %s (this session only)\n' "$_yp_shipped"
     if [ -n "$_yp_has_docker" ]; then
         if [ -n "$_yp_cache_port" ]; then
             printf '  docker cache: Docker Hub via zot on @ORIGIN@ (127.0.0.1:%s)\n' "$_yp_cache_port"

@@ -730,17 +730,24 @@ stub_proxy_shell() {
   stub_cmd ssh 'n=$#; i=0; args=; last=
 for a; do i=$((i+1)); if [ $i -lt $n ]; then args="$args $a"; else last=$a; fi; done
 echo "${args# }" > '$SANDBOX'/ssh.log
+echo "${args# }" >> '$SANDBOX'/ssh-all.log
+case " $args " in *" -R "*) [ -e '$SANDBOX'/shell-fails ] && exit 255 ;; esac
 [ -e '$SANDBOX'/ssh-skip ] && exit ${SSH_STATUS:-0}
 HOME='$SANDBOX'/remote /bin/sh -c "$last"'
   stub_cmd sudo 'exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "$@"'
   local t
-  for t in apt curl git; do
+  for t in apt curl make; do
     stub_cmd $t "echo \"$t \$* https_proxy=\${https_proxy:-}\""
   done
-  for t in sh bash mktemp mkdir chmod ln rm sed env dirname grep cat sleep ls date; do
+  stub_cmd git 'case "$1" in --exec-path) echo '$SANDBOX'/remote/git-core ;;
+*) echo "git $* https_proxy=${https_proxy:-}" ;; esac'
+  for t in sh bash mktemp mkdir chmod ln rm sed env dirname grep cat sleep ls date uname tar gzip cp; do
     /bin/ln -sf $(path=(/usr/bin /bin); whence -p $t) $STUB_BIN/$t
   done
-  /bin/mkdir -p $SANDBOX/remote
+  /bin/mkdir -p $SANDBOX/remote/git-core
+  print '#!/bin/sh' >| $SANDBOX/remote/git-core/git-remote-https
+  /bin/chmod +x $SANDBOX/remote/git-core/git-remote-https
+  export YUPPSSH_TOOLS_CACHE=$SANDBOX/cache ZSSH_DEPLOY=$SANDBOX/no-deploy
 }
 
 test_proxy_shell_ssh_args_and_gost() {
@@ -788,6 +795,138 @@ test_proxy_shell_wraps_tools_and_cleans_up() {
   [[ $d == /tmp/yuppssh-proxy.* ]] || fail "dir: [$d]"
   [[ ! -e $d ]] || { /bin/rm -rf $d; fail "temp dir left" }
   [[ $out == *"yuppssh-proxy-shell: closed the proxy for box" ]] || fail "no close notice: $out"
+}
+
+# Fakes for _zc_yuppssh_tool: a make script, and a git.tar.gz laid out like the
+# real one (./-prefixed members).
+stub_ship_tools() {
+  function _zc_yuppssh_tool() {
+    local d=$SANDBOX/fake-tools
+    /bin/mkdir -p $d/gitroot/bin $d/gitroot/share/yuppssh
+    if [[ $1 == make ]]; then
+      print -r -- $'#!/bin/sh\necho fake make' >| $d/make
+      /bin/chmod 755 $d/make
+      REPLY=$d/make
+    else
+      print -r -- $'#!/bin/sh\necho "fake git $*"' >| $d/gitroot/bin/git
+      /bin/chmod 755 $d/gitroot/bin/git
+      print cert >| $d/gitroot/share/yuppssh/cacert.pem
+      /bin/tar -C $d/gitroot -czf $d/git.tar.gz ./bin ./share
+      REPLY=$d/git.tar.gz
+    fi
+  }
+  function _zc_yuppssh_zot() { return 1 }
+}
+
+ssh_calls() { print ${#${(f)"$(<$SANDBOX/ssh-all.log)"}} }
+
+test_proxy_shell_ships_missing_tools() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  local out
+  out=$(print -l make 'git --version' 'sudo git --version' 'echo "CA=$GIT_SSL_CAINFO"' \
+    'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"shipped: git, make (this session only)"* ]] || fail "banner: $out"
+  [[ $out == *"fake make"* ]] || fail "make: $out"
+  [[ $out == *"[yuppssh-proxy] git via https_proxy="*$'\n'"fake git --version"* ]] || fail "git: $out"
+  [[ $out == *"fake git --version"*"fake git --version"* ]] || fail "sudo git: $out"
+  local d=${${(M)${(f)out}:#DIR=*}#DIR=} ca=
+  local f
+  for f in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+    [[ -e $f ]] && { ca=$f; break }
+  done
+  [[ -n $ca ]] || ca=$d/tools/share/yuppssh/cacert.pem
+  [[ $out == *"CA=$ca"$'\n'* ]] || fail "CA (want $ca): $out"
+  [[ $d == /tmp/yuppssh-proxy.* ]] || fail "dir: [$d]"
+  [[ ! -e $d ]] || { /bin/rm -rf $d; fail "temp dir left" }
+  local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
+  assert_eq ${#calls} 3 "ssh calls"
+  [[ $calls[1] != *(-R|-A)* && $calls[2] != *(-R|-A)* ]] || fail "forwards on probe/upload: $calls"
+}
+
+test_proxy_shell_host_has_both_no_upload() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  local out
+  out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
+  assert_eq $(ssh_calls) 2 "ssh calls"
+  [[ $out != *"shipped:"* && $out != *"not shipping"* ]] || fail "output: $out"
+  assert_eq "$(<$SANDBOX/ssh.log)" \
+    "-A -t -o ControlPath=none -o ExitOnForwardFailure=yes -R 127.0.0.1:3129:127.0.0.1:3129 box" ssh
+}
+
+test_proxy_shell_shadows_git_without_https() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $SANDBOX/remote/git-core/git-remote-https
+  local out
+  out=$(print -l 'git --version' make exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out == *"shipped: git (this host's has no https) (this session only)"* ]] || fail "banner: $out"
+  [[ $out == *"fake git --version"* ]] || fail "git: $out"
+  [[ $out == *"make  https_proxy="* ]] || fail "host make: $out"
+  [[ $out != *"fake make"* ]] || fail "shipped make: $out"
+}
+
+test_proxy_shell_noexec_tmp_ships_nothing() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  stub_cmd chmod 'if [ "$1" = 700 ]; then exit 0; fi; exec /bin/chmod "$@"'
+  local out err
+  out=$(print -l exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
+  err=$(<$SANDBOX/err)
+  [[ $err == *"yuppssh-proxy-shell: not shipping git, make: /tmp on box is noexec"* ]] || fail "stderr: $err"
+  [[ $out == *"this shell reaches the internet"* ]] || fail "no shell: $out"
+  assert_eq $(ssh_calls) 2 "ssh calls"
+}
+
+test_proxy_shell_build_fails_still_starts() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  /bin/rm -f $STUB_BIN/make
+  function _zc_yuppssh_tool() { REPLY='the make build failed'; return 1 }
+  function _zc_yuppssh_zot() { return 1 }
+  local out err
+  out=$(print -l exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
+  err=$(<$SANDBOX/err)
+  [[ $err == *"yuppssh-proxy-shell: not shipping make: the make build failed"* ]] || fail "stderr: $err"
+  [[ $out == *"this shell reaches the internet"* && $out != *"shipped:"* ]] || fail "out: $out"
+}
+
+test_proxy_shell_upload_fails_still_starts() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) exit 1 ;; esac; exec /bin/tar "$@"'
+  local out err
+  out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
+  err=$(<$SANDBOX/err)
+  [[ $err == *"yuppssh-proxy-shell: not shipping git, make: the upload failed"* ]] || fail "stderr: $err"
+  local d=${${(M)${(f)out}:#DIR=*}#DIR=}
+  [[ $d == /tmp/yuppssh-proxy.* && $out != *"shipped:"* ]] || fail "out: $out"
+  [[ ! -e $d ]] || { /bin/rm -rf $d; fail "shell dir left" }
+  local -a left=(/tmp/yuppssh-proxy.*(N))
+  (( ! ${#left} )) || { /bin/rm -rf $left; fail "left: $left" }
+}
+
+test_proxy_shell_shell_fails_removes_shipped_dir() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  : >| $SANDBOX/shell-fails
+  yuppssh-proxy-shell box </dev/null >/dev/null 2>&1
+  assert_eq $? 255 status
+  local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
+  assert_eq ${#calls} 4 "ssh calls"
+  [[ $calls[1] != *-R* && $calls[3] == *-R* ]] || fail "calls: $calls"
+  local -a left=(/tmp/yuppssh-proxy.*(N))
+  (( ! ${#left} )) || { /bin/rm -rf $left; fail "shipped dir left: $left" }
 }
 
 test_proxy_shell_docker_needs_docker_proxy_on() {
