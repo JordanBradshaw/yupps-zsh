@@ -1803,6 +1803,91 @@ test_video_player_override_and_missing() {
   yuppssh-video 2>/dev/null; assert_eq $? 2 "no host"
 }
 
+# _zc_yuppssh_tool: recipe stubs in $SANDBOX/deploy/portable/static; BODY runs
+# with $1 = ARCH and $2 = OUT.
+stub_recipe() {
+  local name=$1
+  /bin/mkdir -p $SANDBOX/deploy/portable/static
+  print -r -- "#!/bin/sh
+$2" >| $SANDBOX/deploy/portable/static/$name.sh
+  /bin/chmod +x $SANDBOX/deploy/portable/static/$name.sh
+  export ZSSH_DEPLOY=$SANDBOX/deploy YUPPSSH_TOOLS_CACHE=$SANDBOX/cache
+}
+
+test_tool_uses_cache() {
+  load_conf --no-stubs
+  stub_recipe make 'echo "$*" >> '$SANDBOX'/recipe.log'
+  /bin/mkdir -p $SANDBOX/cache/aarch64
+  : >| $SANDBOX/cache/aarch64/make
+  _zc_yuppssh_tool make aarch64
+  assert_eq $? 0 status
+  assert_eq "$REPLY" $SANDBOX/cache/aarch64/make reply
+  [[ ! -e $SANDBOX/recipe.log ]] || fail "recipe ran: $(<$SANDBOX/recipe.log)"
+}
+
+test_tool_builds_when_missing() {
+  load_conf --no-stubs
+  stub_recipe make 'echo fake > "$2"; echo "$*" >> '$SANDBOX'/recipe.log'
+  local err
+  _zc_yuppssh_tool make aarch64 2>$SANDBOX/err
+  assert_eq $? 0 status
+  assert_eq "$REPLY" $SANDBOX/cache/aarch64/make reply
+  assert_eq "$(<$REPLY)" fake artifact
+  [[ $(<$SANDBOX/recipe.log) == "aarch64 "* ]] || fail "log: $(<$SANDBOX/recipe.log)"
+  [[ $(<$SANDBOX/err) == *"building make for aarch64"* ]] || fail "err: $(<$SANDBOX/err)"
+  assert_eq "$(print $SANDBOX/cache/aarch64/*)" $SANDBOX/cache/aarch64/make "only the artifact"
+}
+
+test_tool_git_is_tarball() {
+  load_conf --no-stubs
+  stub_recipe git 'echo fake > "$2"'
+  _zc_yuppssh_tool git x86_64 2>/dev/null
+  assert_eq $? 0 status
+  [[ $REPLY == */x86_64/git.tar.gz ]] || fail "reply: $REPLY"
+  [[ -e $REPLY ]] || fail "no artifact"
+}
+
+test_tool_build_fails_leaves_nothing() {
+  load_conf --no-stubs
+  stub_recipe make 'echo partial > "$2"; exit 1'
+  _zc_yuppssh_tool make aarch64 2>/dev/null
+  assert_eq $? 1 status
+  assert_eq "$REPLY" 'the make build failed' reason
+  [[ -z $(print $SANDBOX/cache/aarch64/*(N)) ]] || fail "left: $(print $SANDBOX/cache/aarch64/*)"
+}
+
+test_tool_unsupported_arch() {
+  load_conf --no-stubs
+  stub_recipe make 'echo "no static build for mips" >&2; exit 1'
+  _zc_yuppssh_tool make mips 2>/dev/null
+  assert_eq $? 1 status
+  assert_eq "$REPLY" 'no static build for mips' reason
+  [[ -z $(print $SANDBOX/cache/mips/*(N)) ]] || fail "left files"
+}
+
+test_tool_no_deploy() {
+  load_conf --no-stubs
+  unset ZSSH_DEPLOY
+  export XDG_DATA_HOME=$SANDBOX/none YUPPSSH_TOOLS_CACHE=$SANDBOX/cache
+  _zc_yuppssh_tool make aarch64 2>/dev/null
+  assert_eq $? 1 status
+  assert_eq "$REPLY" 'no chezmoi-deploy checkout (set ZSSH_DEPLOY)' reason
+}
+
+test_deploy_from_chezmoi_source() {
+  load_conf --no-stubs
+  unset ZSSH_DEPLOY
+  export XDG_DATA_HOME=$SANDBOX/none
+  /bin/mkdir -p $SANDBOX/repos/chezmoi-deploy/portable/static
+  : >| $SANDBOX/repos/chezmoi-deploy/portable/static/make.sh
+  stub_cmd chezmoi 'echo '$SANDBOX'/repos/chezmoi/home'
+  stub_cmd git 'echo '$SANDBOX'/repos/chezmoi'
+  rehash
+  _zc_yuppssh_deploy
+  assert_eq $? 0 status
+  assert_eq "$REPLY" $SANDBOX/repos/chezmoi-deploy reply
+}
+
 test_zc_docker_ssh_runs_command_in_container() {
   load_conf
   local out=$($REPO_DIR/bin/zc-docker-ssh -l me -p 22 -T web -i key 'xpra _proxy :5')

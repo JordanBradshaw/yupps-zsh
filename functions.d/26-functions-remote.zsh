@@ -543,6 +543,67 @@ function _zc_yuppssh_zot_config() {
 }'
 }
 
+##? _zc_yuppssh_deploy - find the chezmoi-deploy checkout (ZSSH_DEPLOY, next to the chezmoi repo, or in the data dir); $REPLY is its path
+function _zc_yuppssh_deploy() {
+    emulate -L zsh
+    local d src top
+    local -a cands=()
+    [[ -n $ZSSH_DEPLOY ]] && cands+=($ZSSH_DEPLOY)
+    if (( ${+commands[chezmoi]} )); then
+        src=$(command chezmoi source-path 2>/dev/null)
+        if [[ -n $src ]] && top=$(command git -C $src rev-parse --show-toplevel 2>/dev/null) && [[ -n $top ]]; then
+            cands+=(${top:h}/chezmoi-deploy)
+        fi
+    fi
+    cands+=(${XDG_DATA_HOME:-$HOME/.local/share}/chezmoi-deploy)
+    for d in $cands; do
+        if [[ -f $d/portable/static/make.sh ]]; then
+            REPLY=$d
+            return 0
+        fi
+    done
+    REPLY=
+    return 1
+}
+
+##? _zc_yuppssh_tool NAME ARCH - path of the cached static NAME (make or git) for ARCH, built with chezmoi-deploy when missing; $REPLY is the path, or on failure the reason
+function _zc_yuppssh_tool() {
+    emulate -L zsh
+    zmodload -F zsh/files b:zf_mkdir b:zf_mv b:zf_rm
+    local name=$1 arch=$2 deploy line log=
+    local file=$name
+    [[ $name == git ]] && file=git.tar.gz
+    local dir=${YUPPSSH_TOOLS_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/yuppssh/tools}/$arch
+    if [[ -s $dir/$file ]]; then
+        REPLY=$dir/$file
+        return 0
+    fi
+    if ! _zc_yuppssh_deploy; then
+        REPLY='no chezmoi-deploy checkout (set ZSSH_DEPLOY)'
+        return 1
+    fi
+    deploy=$REPLY
+    zf_mkdir -p -- $dir || { REPLY="the $name build failed"; return 1 }
+    local tmp=$dir/.$file.$$.$RANDOM
+    print -u2 "yuppssh-proxy-shell: building $name for $arch with $deploy (the first build takes minutes)"
+    # stdout goes to the terminal's stderr; the recipe's stderr is shown and kept.
+    command $deploy/portable/static/$name.sh $arch $tmp 2>&1 >&2 | while IFS= read -r line; do
+        print -ru2 -- $line
+        log+=$line$'\n'
+    done
+    if (( pipestatus[1] == 0 )) && [[ -s $tmp ]] && zf_mv -f -- $tmp $dir/$file; then
+        REPLY=$dir/$file
+        return 0
+    fi
+    zf_rm -f -- $tmp
+    if [[ $log == *"no static build for $arch"* ]]; then
+        REPLY="no static build for $arch"
+    else
+        REPLY="the $name build failed"
+    fi
+    return 1
+}
+
 ##? _zc_yuppssh_zot NAME - start zot (a Docker Hub cache, see _zc_yuppssh_zot_config) unless it is running; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
 function _zc_yuppssh_zot() {
     local port=${YUPPSSH_ZOT_PORT:-5050} pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-zot.pid
