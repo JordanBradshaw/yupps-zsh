@@ -943,7 +943,7 @@ test_proxy_shell_aux_ssh_calls_disable_forwarding() {
   local -a calls=("${(@f)$(<$SANDBOX/ssh-all.log)}")
   local c
   for c in $calls[1,2]; do
-    [[ $c == *"-o ForwardAgent=no -o ClearAllForwardings=yes -A -R 1:1:1 -a box"* ]] || fail "call: $c"
+    [[ $c == *"-S none -o ControlPath=none -o ForwardAgent=no -o ClearAllForwardings=yes -A -R 1:1:1 -a box"* ]] || fail "call: $c"
   done
   [[ $calls[3] == "-A -t "* ]] || fail "shell call: $calls[3]"
 }
@@ -969,7 +969,31 @@ test_proxy_shell_login_noise_does_not_break_upload() {
   out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>&1)
   [[ $out == *"shipped: git, make"* ]] || fail "out: $out"
   local d=${${(M)${(f)out}:#DIR=*}#DIR=}
-  [[ $d == /tmp/yuppssh-proxy.* && ! -e $d ]] || { /bin/rm -rf $d; fail "dir: $d" }
+  local up=${${(M)${(s: :)"$(<$SANDBOX/tar-dirs)"}:#/tmp/yuppssh-proxy.*}[1]}
+  [[ -n $up && $d == $up ]] || fail "shell dir [$d] is not the uploaded [$up]"
+  [[ ! -e $up ]] || { /bin/rm -rf $up; fail "dir left: $up" }
+}
+
+test_proxy_shell_two_dir_records_fall_back() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  stub_ship_tools
+  /bin/rm -f $STUB_BIN/git $STUB_BIN/make
+  stub_cmd tar 'case "$*" in *"-C /tmp/yuppssh-proxy."*) echo "$*" >> '$SANDBOX'/tar-dirs; echo "yuppssh-dir /tmp/yuppssh-proxy.ZZZZZZ" ;; esac; exec /bin/tar "$@"'
+  local out err
+  out=$(print -l 'echo "DIR=$_yp_dir"' exit | yuppssh-proxy-shell box 2>$SANDBOX/err)
+  err=$(<$SANDBOX/err)
+  [[ $err == *"not shipping git, make: the upload failed"* && $out != *"shipped:"* ]] || fail "err: $err out: $out"
+  local up=${${(M)${(s: :)"$(<$SANDBOX/tar-dirs)"}:#/tmp/yuppssh-proxy.*}[1]}
+  [[ -n $up && ! -e $up ]] || { /bin/rm -rf $up; fail "upload dir left: $up" }
+}
+
+test_proxy_shell_aux_flags_go_before_double_dash() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  print exit | yuppssh-proxy-shell box -A -- >/dev/null 2>&1
+  local c=${${(f)"$(<$SANDBOX/ssh-all.log)"}[1]}
+  [[ $c == *"-A -a -- box" ]] || fail "call: $c"
 }
 
 test_proxy_shell_docker_needs_docker_proxy_on() {

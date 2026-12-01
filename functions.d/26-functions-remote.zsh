@@ -607,6 +607,17 @@ function _zc_yuppssh_tool() {
     }
 }
 
+##? _zc_yuppssh_aux HOST CMD SSH_OPTS... - run CMD on HOST with ssh and no forwarding, no shared connection; the flags go before a caller's `--`
+function _zc_yuppssh_aux() {
+    local host=$1 cmd=$2
+    shift 2
+    local -a pre post
+    local i=${@[(i)--]}
+    pre=("$@[1,i-1]") post=("$@[i,-1]")
+    (( i > $# )) && post=()
+    command ssh -S none -o ControlPath=none -o ForwardAgent=no -o ClearAllForwardings=yes $pre -a $post $host $cmd
+}
+
 ##? _zc_yuppssh_probe HOST SSH_OPTS... - ask HOST (with sh) for its arch, the tools it lacks, a git without https, and whether /tmp runs files, tar and gzip; $REPLY is the lines
 function _zc_yuppssh_probe() {
     local host=$1 script
@@ -627,7 +638,7 @@ x=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) && {
 for t in tar gzip; do
     if command -v "$t" >/dev/null 2>&1; then echo "$t yes"; else echo "$t no"; fi
 done'
-    REPLY=$(command ssh -o ForwardAgent=no -o ClearAllForwardings=yes "$@" -a $host "sh -c ${(qq)script}" </dev/null)
+    REPLY=$(_zc_yuppssh_aux $host "sh -c ${(qq)script}" "$@" </dev/null)
 }
 
 ##? _zc_yuppssh_stage STAGE NAME FILE - add the cached static NAME (make or git) in FILE to STAGE/tools
@@ -700,19 +711,20 @@ if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir $d"; else rm -rf "$d"; exit 1; f
             }
         done
         command tar -C $stage -c${z}f - tools |
-            command ssh -o ForwardAgent=no -o ClearAllForwardings=yes "$@" -a $host "sh -c ${(qq)${unpack//@Z@/$z}}" >| $stage.out
+            _zc_yuppssh_aux $host "sh -c ${(qq)${unpack//@Z@/$z}}" "$@" >| $stage/out
         st=(${pipestatus})
-        out=$(<$stage.out)
+        out=$(<$stage/out)
+        local -a dirs
+        local x='[A-Za-z0-9]'
+        dirs=(${${(M)${(f)out}:#yuppssh-dir /tmp/yuppssh-proxy.${~x}${~x}${~x}${~x}${~x}${~x}}#yuppssh-dir })
         d=
-        for rline in ${(f)out}; do
-            [[ $rline == "yuppssh-dir /tmp/yuppssh-proxy."[A-Za-z0-9]* && ${rline#"yuppssh-dir /tmp/"} != *[^A-Za-z0-9._-]* ]] && d=${rline#yuppssh-dir }
-        done
-        if [[ -n $d ]] && (( st[1] || st[2] )); then
-            command ssh -o ForwardAgent=no -o ClearAllForwardings=yes "$@" -a $host "rm -rf ${(q)d}" </dev/null >/dev/null 2>&1
+        (( $#dirs == 1 )) && d=$dirs[1]
+        if (( $#dirs && (st[1] || st[2] || $#dirs > 1) )); then
+            _zc_yuppssh_aux $host "rm -rf ${(j: :)${(@q)dirs}}" "$@" </dev/null >/dev/null 2>&1
             d=
         fi
     } always {
-        zf_rm -rf -- $stage $stage.out
+        zf_rm -rf -- $stage
     }
     if [[ -z $d ]]; then
         print -u2 "yuppssh-proxy-shell: not shipping ${(j:, :)ok}: the upload failed"
@@ -858,7 +870,7 @@ bash --rcfile "$d/rc" -i'
         -R 127.0.0.1:$port:127.0.0.1:$port $cache_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     if (( status_ == 255 )) && [[ -n $shipdir ]]; then
-        command ssh -o ForwardAgent=no -o ClearAllForwardings=yes ${opts[-i]:+-i} ${opts[-i]} "$@" -a $host "rm -rf ${(q)shipdir}" </dev/null >/dev/null 2>&1
+        _zc_yuppssh_aux $host "rm -rf ${(q)shipdir}" ${opts[-i]:+-i} ${opts[-i]} "$@" </dev/null >/dev/null 2>&1
     fi
     kill $pid 2>/dev/null
     zf_rm -f -- $pidfile
