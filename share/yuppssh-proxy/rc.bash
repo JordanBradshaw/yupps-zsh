@@ -53,7 +53,6 @@ _yp_certs=${YUPPSSH_DOCKER_CERTS:-/etc/docker/certs.d}
 _yp_regpid=${YUPPSSH_REGISTRY_PIDFILE:-/run/yuppssh-proxy-registry.pid}
 _yp_owner=${YUPPSSH_OWNER_FILE:-/etc/docker/yuppssh-proxy/journal}
 _yp_lockf=${YUPPSSH_LOCK:-/run/yuppssh-proxy.lock}
-_yp_lockl=$_yp_lockf.link
 _yp_locked=
 _yp_made_jdir=
 _yp_docker_on=0
@@ -96,54 +95,32 @@ if command -v docker >/dev/null 2>&1; then
         case $1 in '' | *[!0-9]*) return 1 ;; esac
         [ -n "$2" ] && [ "$(_yp_start "$1")" = "$2" ]
     }
-    # _yp_lock: take the host-wide lock (1: busy after YUPPSSH_LOCK_WAIT, 5 s). With flock,
-    # a file lock that goes with the shell; without (BusyBox), a symlink
-    # whose target is the holder's "pid:start" (made in one atomic step), broken
-    # only when that holder is dead.
+    # _yp_lock: take the host-wide kernel lock (flock -n on fd 9, retried for
+    # YUPPSSH_LOCK_WAIT seconds, 5 by default; BusyBox's flock has no -w).
+    # It goes with the shell. 1: no flock, or busy (the journal names the holder).
     _yp_lock() {
-        local waited=0 max=${YUPPSSH_LOCK_WAIT:-5} holder took me
+        local n=0 max=${YUPPSSH_LOCK_WAIT:-5}
         [ -n "$_yp_locked" ] && return 0
-        me="$$:$(_yp_start $$)"
-        if command -v flock >/dev/null 2>&1; then
-            [ -e "$_yp_lockf" ] || sudo sh -c ': >>"$1"; chmod 666 "$1"' sh "$_yp_lockf" 2>/dev/null
-            { exec 9>>"$_yp_lockf"; } 2>/dev/null || { echo "yuppssh-proxy: cannot open the lock $_yp_lockf" >&2; return 1; }
-            if ! flock -w "$max" 9; then
-                exec 9>&-
-                echo "yuppssh-proxy: another session is changing docker's setup (lock $_yp_lockf); try again in a moment" >&2
-                return 1
-            fi
-            _yp_locked=flock
-            return 0
+        if ! command -v flock >/dev/null 2>&1; then
+            echo "yuppssh-proxy: no flock on this host, so docker's setup cannot be changed safely; docker is left as it is" >&2
+            return 1
         fi
-        while :; do
-            if sudo ln -s "$me" "$_yp_lockl" 2>/dev/null; then _yp_locked=link; return 0; fi
-            holder=$(readlink "$_yp_lockl" 2>/dev/null)
-            if [ "$holder" = "$me" ]; then _yp_locked=link; return 0; fi
-            if [ -n "$holder" ] && ! _yp_alive "${holder%%:*}" "${holder#*:}"; then
-                # Move it away in one step, and put it back if it was not the dead one we saw.
-                if sudo mv "$_yp_lockl" "$_yp_lockl.old.$$" 2>/dev/null; then
-                    took=$(readlink "$_yp_lockl.old.$$" 2>/dev/null)
-                    if [ "$took" = "$holder" ]; then
-                        sudo rm -f "$_yp_lockl.old.$$"
-                    else
-                        sudo mv -n "$_yp_lockl.old.$$" "$_yp_lockl" 2>/dev/null || sudo rm -f "$_yp_lockl.old.$$"
-                    fi
-                fi
-                continue
-            fi
-            if [ "$waited" -ge "$max" ]; then
-                echo "yuppssh-proxy: another session is changing docker's setup (lock $_yp_lockl, held by ${holder:-?}); try again in a moment" >&2
+        [ -e "$_yp_lockf" ] || sudo sh -c ': >>"$1"; chmod 666 "$1"' sh "$_yp_lockf" 2>/dev/null
+        { exec 9>>"$_yp_lockf"; } 2>/dev/null || { echo "yuppssh-proxy: cannot open the lock $_yp_lockf" >&2; return 1; }
+        while ! flock -n 9; do
+            if [ "$n" -ge "$max" ]; then
+                exec 9>&-
+                _yp_owner_read 2>/dev/null
+                echo "yuppssh-proxy: another session${_o_dir:+ ($_o_dir, pid $_o_pid)} is changing docker's setup (lock $_yp_lockf); try again in a moment" >&2
                 return 1
             fi
             sleep 1
-            waited=$((waited + 1))
+            n=$((n + 1))
         done
+        _yp_locked=flock
     }
     _yp_unlock() {
-        case $_yp_locked in
-            flock) exec 9>&- ;;
-            link) [ "$(readlink "$_yp_lockl" 2>/dev/null)" = "$$:$(_yp_start $$)" ] && sudo rm -f "$_yp_lockl" ;;
-        esac
+        [ -n "$_yp_locked" ] && exec 9>&-
         _yp_locked=
         return 0
     }
@@ -295,9 +272,13 @@ echo "$p $s" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_
                 return 1
             fi
             # Ours from before, or a session that ended without undoing it (or a reboot).
-            _yp_pending && stale=1
-            _yp_undo && _yp_journal_drop || { echo "docker-proxy-on: left as it was" >&2; return 1; }
-            [ "$_yp_undid_dropin" = 1 ] && stale=1
+            _yp_undo || { echo "docker-proxy-on: left as it was" >&2; return 1; }
+            # The old journal stays until docker has restarted without its changes.
+            if _yp_pending || [ "$_yp_undid_dropin" = 1 ]; then
+                _yp_rec "restart 1"
+                _yp_restart_docker || { echo "docker-proxy-on: docker did not restart off the old setup; left as it was (journal kept)" >&2; return 1; }
+            fi
+            _yp_journal_drop || { echo "docker-proxy-on: left as it was" >&2; return 1; }
         fi
         # An older version's backup here is from a session that ended without
         # undoing it: put its daemon.json back and drop its drop-in.

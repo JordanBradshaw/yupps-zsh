@@ -1059,7 +1059,7 @@ stub_docker_cache() {
 case "$*" in restart*) [ -e '$SANDBOX'/restart-fails ] && { /bin/rm -f '$SANDBOX'/restart-fails; exit 1; } ;; esac
 exit 0'
   local t
-  for t in cp mv tee test head cut sed grep tr tail wc rmdir kill sleep readlink; do
+  for t in flock cp mv tee test head cut sed grep tr tail wc rmdir kill sleep readlink; do
     [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
   done
   /bin/mkdir -p $SANDBOX/etc $SANDBOX/etc/yuppssh
@@ -2363,9 +2363,10 @@ test_registry_chmod_failure_is_not_ignored() {
   kill $(<$SANDBOX/yuppssh-registry.pid) 2>/dev/null
   /bin/rm -f $SANDBOX/yuppssh-registry.pid
   : >| $SANDBOX/zot.log
-  zf_chmod() { return 1 }
+  zmodload -F zsh/files b:zf_chmod
+  zf_chmod() { [[ $* == *credentials.json* ]] && return 1; builtin zf_chmod "$@" }
   _zc_yuppssh_registry_creds n $base/registry a.example.io 2>/dev/null
-  assert_eq $? 1 "unchanged credentials, chmod fails"
+  assert_eq $? 1 "unchanged credentials, chmod of credentials.json fails"
   local err
   err=$(YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>&1)
   assert_eq $? 1 "registry"
@@ -2373,47 +2374,56 @@ test_registry_chmod_failure_is_not_ignored() {
   [[ ! -s $SANDBOX/zot.log && ! -e $SANDBOX/yuppssh-registry.pid ]] || fail "zot started"
 }
 
-test_registry_lock_held_by_a_live_session_fails_with_a_message() {
+# A flock like BusyBox's: -n, -s, -x, -u only; -w is an error.
+stub_busybox_flock() {
+  stub_cmd flock 'case "$1" in -w*) echo "flock: unrecognized option: w" >&2; exit 1 ;; esac
+[ "$1" = -n ] && shift
+exec /usr/bin/flock -n "$@"'
+}
+
+test_registry_no_flock_refuses_the_docker_parts() {
   load_conf --no-stubs
   stub_registry_host
-  /bin/sleep 30 &!
-  local other=$!
-  /bin/ln -s "$other:$(owner_start $other)" $YUPPSSH_LOCK.link
+  /bin/rm -f $STUB_BIN/flock
   local before=$(reg_state)
-  local out=$(cache_session docker-proxy-on docker-proxy-off)
-  kill $other 2>/dev/null
-  [[ $out == *rc1=1* && $out == *rc2=1* ]] || fail "status: $out"
-  [[ $out == *"another session is changing docker's setup"*"held by $other:"* ]] || fail "message: $out"
+  local out=$(cache_session docker-proxy-on docker-proxy-off 'echo SHELL-OK')
+  [[ $out == *rc1=1* && $out == *rc2=1* && $out == *SHELL-OK* ]] || fail "status: $out"
+  [[ $out == *"no flock on this host"* ]] || fail "message: $out"
   assert_eq "$(reg_state)" "$before" "state"
-  [[ -L $YUPPSSH_LOCK.link ]] || fail "took the live holder's lock"
+  [[ ! -e $YUPPSSH_DOCKER_DROPIN && ! -e $SANDBOX/systemctl.log ]] || fail "touched docker"
 }
 
-test_registry_lock_of_a_dead_holder_is_broken_and_released() {
-  load_conf --no-stubs
-  stub_registry_host
-  /bin/ln -s "99999999:1" $YUPPSSH_LOCK.link
-  local out=$(cache_session docker-proxy-on docker-proxy-off)
-  [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "status: $out"
-  [[ ! -e $YUPPSSH_LOCK.link && ! -L $YUPPSSH_LOCK.link ]] || fail "lock left"
-  [[ -z $(print $YUPPSSH_LOCK.link.old.*(N)) ]] || fail "moved lock left"
-}
-
-test_registry_flock_serializes_when_available() {
+test_registry_contention_waits_then_fails_naming_the_holder() {
   [[ -x /usr/bin/flock ]] || { print -u2 "    (skipped: no flock)"; return 0 }
   load_conf --no-stubs
   stub_registry_host
-  /bin/ln -sf /usr/bin/flock $STUB_BIN/flock
+  stub_busybox_flock
+  /bin/sleep 30 &!
+  local other=$!
+  print -r -- "owner $other $(owner_start $other) $SANDBOX" >| $YUPPSSH_OWNER_FILE
   : >| $YUPPSSH_LOCK
-  /usr/bin/flock $YUPPSSH_LOCK /bin/sleep 5 &!
-  local holder=$!
+  /usr/bin/flock $YUPPSSH_LOCK /bin/sleep 6 &!
   /bin/sleep 0.3
-  local before=$(reg_state)
-  local out=$(cache_session docker-proxy-on)
-  [[ $out == *rc1=1* && $out == *"another session is changing docker's setup"* ]] || fail "busy: $out"
+  local before=$(reg_state) t0=$EPOCHSECONDS
+  local out=$(cache_session docker-proxy-on docker-proxy-off)
+  kill $other 2>/dev/null
+  [[ $out == *rc1=1* && $out == *rc2=1* ]] || fail "status: $out"
+  [[ $out == *"another session ($SANDBOX, pid $other) is changing docker's setup"* ]] || fail "holder: $out"
   assert_eq "$(reg_state)" "$before" "state"
-  /bin/sleep 5.2
+  /bin/sleep 5.5
+  rm -f $YUPPSSH_OWNER_FILE
   out=$(cache_session docker-proxy-on docker-proxy-off)
-  [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "free: $out"
+  [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "free (flock -n only): $out"
+}
+
+test_registry_relay_does_not_hold_the_lock() {
+  [[ -x /usr/bin/flock ]] || { print -u2 "    (skipped: no flock)"; return 0 }
+  load_conf --no-stubs
+  stub_registry_host
+  stub_busybox_flock
+  local out=$(cache_session docker-proxy-on 'flock -n '$YUPPSSH_LOCK' cat /dev/null; echo "LOCKFREE=$?"')
+  [[ $out == *rc1=0* ]] || fail "on: $out"
+  [[ $out == *LOCKFREE=0* ]] || fail "lock still held while the relay runs: $out"
 }
 
 # A session killed hard (no exit trap), then a reboot: the /run files and the
@@ -2427,7 +2437,7 @@ test_registry_recovers_after_a_hard_kill_and_reboot() {
   grep -q '# yuppssh-proxy ' $YUPPSSH_HOSTS_FILE || fail "no hosts line left"
   local p=$(relay_pid)
   kill $p 2>/dev/null
-  /bin/rm -f $YUPPSSH_REGISTRY_PIDFILE $YUPPSSH_LOCK $YUPPSSH_LOCK.link
+  /bin/rm -f $YUPPSSH_REGISTRY_PIDFILE $YUPPSSH_LOCK
   /bin/sed -i 's/^boot .*/boot 00000000-0000-0000-0000-000000000000/' $YUPPSSH_OWNER_FILE
   local out=$(cache_session docker-proxy-on docker-proxy-off)
   [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "status: $out"
@@ -2490,6 +2500,21 @@ restart 1" >| $YUPPSSH_OWNER_FILE
   local out=$(cache_session docker-proxy-on)
   [[ $out == *rc1=0* ]] || fail "status: $out"
   [[ -s $SANDBOX/systemctl.log ]] || fail "docker not restarted"
+  [[ ! -e $YUPPSSH_OWNER_FILE ]] || fail "journal left"
+}
+
+test_docker_on_keeps_the_old_journal_until_docker_restarted() {
+  load_conf --no-stubs
+  stub_registry_host
+  print -r -- "owner 99999999 1 $SANDBOX/gone
+boot $(</proc/sys/kernel/random/boot_id)
+dropin 1" >| $YUPPSSH_OWNER_FILE
+  print '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  local out=$(cache_session ': > '$SANDBOX'/restart-fails' docker-proxy-on 'cp $YUPPSSH_OWNER_FILE '$SANDBOX'/journal.1' )
+  [[ $out == *rc2=1* ]] || fail "on should fail: $out"
+  [[ -s $SANDBOX/journal.1 && $(tail -n1 $SANDBOX/journal.1) == "restart 1" && $(head -n1 $SANDBOX/journal.1) == "owner 99999999 1 "* ]] || fail "journal lost: $(<$SANDBOX/journal.1)"
+  out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* ]] || fail "next attempt: $out"
   [[ ! -e $YUPPSSH_OWNER_FILE ]] || fail "journal left"
 }
 
