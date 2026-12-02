@@ -249,7 +249,10 @@ http_status_raw() {
 import socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
 s.sendall(sys.argv[2].encode().decode("unicode_escape").encode("latin-1"))
-print(s.recv(100).split(b" ")[1].decode())
+if len(sys.argv) < 4:
+    s.shutdown(socket.SHUT_WR)
+parts = s.recv(100).split(b" ")
+print(parts[1].decode() if len(parts) > 1 else "none")
 P
 }
 
@@ -272,9 +275,12 @@ test_chunked_framing() {
 test_hanging_upstream() {
   setup_upstream
   PREFIX=ssh://git@hang.example.com/
-  print -r -- '#!/bin/sh
+  local pids=$SANDBOX/hang.pids
+  print -r -- "#!/bin/sh
+echo \$\$ >> $pids
 sleep 3141 &
-wait' >| $SANDBOX/hang
+echo \$! >> $pids
+wait" >| $SANDBOX/hang
   chmod +x $SANDBOX/hang
   export GIT_SSH_COMMAND=$SANDBOX/hang YUPPSSH_GIT_CLONE_TIMEOUT=1 YUPPSSH_GIT_FETCH_INTERVAL=5
   start_server
@@ -282,8 +288,11 @@ wait' >| $SANDBOX/hang
   c1=$(curl -s -o $SANDBOX/b1 -w '%{http_code} %{time_total}' $u)
   c2=$(curl -s -o $SANDBOX/b2 -w '%{http_code} %{time_total}' $u)
   sleep 0.3
-  local left=$(pgrep -f 'sleep 3141' | wc -l)
-  pkill -f 'sleep 3141'
+  local left=0 pid
+  for pid in $(<$pids); do
+    kill -0 $pid 2>/dev/null && { (( left++ )); kill -9 $pid 2>/dev/null }
+  done
+  [[ -s $pids ]] || fail "fixture never ran"
   assert_eq ${c1%% *} 502 first-status
   assert_eq ${c2%% *} 502 second-status
   grep -q timeout $SANDBOX/b1 || fail "reason not 'timeout': $(<$SANDBOX/b1)"
@@ -318,6 +327,83 @@ test_no_git_stderr_or_query_leaked() {
   sleep 0.2
   grep -q secret123 $SANDBOX/data/git-cache.log && fail "query in log"
   grep -q 'fatal' $SANDBOX/data/git-cache.log && fail "git stderr in log"
+  return 0
+}
+
+test_identity_checked_on_every_request() {
+  setup_upstream; start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app.git c || fail "clone"
+  local up2=$SANDBOX/up2; mkdir -p $up2
+  git clone -q --bare $UP/app.git $up2/app.git
+  restart_server file://$up2/
+  local base=http://127.0.0.1:$PORT/local/app.git
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' "$base/HEAD") 502 head
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/x-git-upload-pack-request' --data-binary 0000 "$base/git-upload-pack") 502 upload-pack
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' "$base/info/refs?service=git-upload-pack") 200 "discovery re-clones"
+  assert_eq $(curl -s -o /dev/null -w '%{http_code}' "$base/HEAD") 200 "after re-clone"
+}
+
+test_chunked_strict() {
+  setup_upstream; start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app.git c || fail "clone"
+  local h='POST /local/app.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-git-upload-pack-request\r\nConnection: close\r\n'
+  local te='Transfer-Encoding: chunked\r\n'
+  assert_eq $(http_status_raw "${h}${te}\r\n+4\r\nabcd\r\n0\r\n\r\n") 400 plus
+  assert_eq $(http_status_raw "${h}${te}\r\n0x4\r\nabcd\r\n0\r\n\r\n") 400 0x
+  assert_eq $(http_status_raw "${h}${te}\r\n4 \r\nabcd\r\n0\r\n\r\n") 400 space
+  assert_eq $(http_status_raw "${h}${te}\r\n4_0\r\nabcd\r\n0\r\n\r\n") 400 underscore
+  assert_eq $(http_status_raw "${h}${te}\r\n4\nabcd\r\n0\r\n\r\n") 400 bare-lf-size
+  assert_eq $(http_status_raw "${h}${te}\r\n4\r\nabcd\n0\r\n\r\n") 400 bare-lf-data
+  assert_eq $(http_status_raw "${h}${te}\r\n4\r\nabcd\r\n0\r\n") 400 eof-before-final-crlf
+  assert_eq $(http_status_raw "${h}${te}Content-Length: 4\r\n\r\n4\r\nabcd\r\n0\r\n\r\n") 400 te-and-cl
+  assert_eq $(http_status_raw "${h}Transfer-Encoding: gzip, chunked\r\n\r\n") 501 other-te
+  local code=$(http_status_raw "${h}${te}\r\n4;ext=1\r\nabcd\r\n0\r\nX-T: 1\r\n\r\n")
+  [[ $code == (400|413|501) ]] && fail "valid chunked request with extension and trailer rejected: $code"
+  return 0
+}
+
+test_body_limits() {
+  setup_upstream
+  start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app.git c || fail "clone"
+  export YUPPSSH_GIT_MAX_BODY=100 YUPPSSH_GIT_MAX_SPOOL=1
+  restart_server $PREFIX
+  local h='POST /local/app.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-git-upload-pack-request\r\nConnection: close\r\n'
+  assert_eq $(http_status_raw "${h}Content-Length: 1000\r\n\r\n") 413 content-length
+  assert_eq $(http_status_raw "${h}Transfer-Encoding: chunked\r\n\r\nc8\r\n") 413 chunked-size
+  assert_eq $(http_status_raw "${h}Transfer-Encoding: chunked\r\n\r\n40\r\n$(printf 'a%.0s' {1..64})\r\n40\r\n") 413 chunked-total
+  # a slow upload holds the only slot
+  python3 - $PORT <<'P' &!
+import socket, sys, time
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+s.sendall(b"POST /local/app.git/git-upload-pack HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\nabc")
+time.sleep(4)
+P
+  sleep 0.7
+  assert_eq $(http_status_raw "${h}Content-Length: 5\r\n\r\nhello") 503 concurrent-cap
+}
+
+test_route_forms() {
+  setup_upstream
+  git init -q --bare -b main $UP/team.git/sub/repo.git
+  git -C $SANDBOX/work/app push -q $UP/team.git/sub/repo.git main
+  start_server
+  cd $SANDBOX
+  cgit clone -q ${PREFIX}app c1 || fail "suffixless clone"
+  assert_eq $(<c1/a) app suffixless
+  cgit clone -q ${PREFIX}team.git/sub/repo.git c2 || fail "namespace ending in .git"
+  assert_eq $(<c2/a) app namespace
+}
+
+test_malformed_request_line() {
+  setup_upstream; start_server
+  local c2=$(http_status_raw 'GET /a b c\r\n\r\n')
+  [[ $c2 != none ]] || fail "no response to malformed request line"
+  sleep 0.3
+  grep -q Traceback $SANDBOX/srv.out && fail "traceback on malformed request: $(grep -A3 Traceback $SANDBOX/srv.out | tail -2)"
   return 0
 }
 
