@@ -39,7 +39,7 @@ function yuppssh() {
             (( $#name - 8 > width )) && width=$(( $#name - 8 ))
         done
         print -r -- "usage: yuppssh COMMAND [ARGS...] runs yuppssh-COMMAND; yuppssh-COMMAND --help shows one"
-        print -r -- "every command takes -i KEY (an ssh identity file) before HOST"
+        print -r -- "the commands that take a HOST accept -i KEY (an ssh identity file) before it"
         print -r -- ""
         local c= n=
         (( ${+functions[_zc_help_color]} )) && _zc_help_color && c=$'\e[1;36m' n=$'\e[0m'
@@ -1220,10 +1220,26 @@ function yuppssh-proxy-shell() {
         return 1
     }
     zmodload -F zsh/datetime p:EPOCHSECONDS
-    rc=${${${rc//@PORT@/$port}//@ORIGIN@/${HOST%%.*}}//@NOW@/$EPOCHSECONDS} wrap=${wrap//@PORT@/$port}
+    rc=${rc//@PORT@/$port} wrap=${wrap//@PORT@/$port}
     local pidfile=${XDG_RUNTIME_DIR:-/tmp}/yuppssh-proxy-shell-$port.pid pid
     _zc_yuppssh_gost $0 $port $pidfile || return 1
     pid=$REPLY
+    # Ctrl-C while shipping (a build can take minutes) must not leave gost up.
+    local shipdir shipped= n
+    zmodload -F zsh/files b:zf_rm
+    {
+        _zc_yuppssh_ship $host ${opts[-i]:+-i} ${opts[-i]} "$@"
+        shipdir=$REPLY
+    } always {
+        if (( TRY_BLOCK_ERROR )); then
+            kill $pid 2>/dev/null
+            zf_rm -f -- $pidfile
+        fi
+    }
+    for n in $reply; do
+        [[ $n == git && -n $_zc_yuppssh_shadow ]] && n+=" (this host's has no https)"
+        shipped+=${shipped:+, }$n
+    done
     # Optional caches, each on its own HOST port: PORT+1 forwards to the TLS
     # zot for the private registries, PORT+2 to the git cache. One ssh call
     # asks which of those ports HOST already uses.
@@ -1261,26 +1277,13 @@ function yuppssh-proxy-shell() {
             git_fwd=(-R 127.0.0.1:$(( port + 2 )):127.0.0.1:$git_port)
         fi
     fi
-    rc=${${rc//@REGISTRIES@/$regs}//@REGPORT@/${regs:+$(( port + 1 ))}} wrap=${wrap//@REGISTRIES@/$regs}
-    rc=${${rc//@GITMIRRORS@/$gitmirrors}//@GITPORT@/${gitmirrors:+$(( port + 2 ))}}
-    wrap=${${wrap//@GITMIRRORS@/$gitmirrors}//@ORIGIN@/${HOST%%.*}}
-    # Ctrl-C while shipping (a build can take minutes) must not leave gost up.
-    local shipdir shipped= n
-    zmodload -F zsh/files b:zf_rm
-    {
-        _zc_yuppssh_ship $host ${opts[-i]:+-i} ${opts[-i]} "$@"
-        shipdir=$REPLY
-    } always {
-        if (( TRY_BLOCK_ERROR )); then
-            kill $pid 2>/dev/null
-            zf_rm -f -- $pidfile
-        fi
-    }
-    for n in $reply; do
-        [[ $n == git && -n $_zc_yuppssh_shadow ]] && n+=" (this host's has no https)"
-        shipped+=${shipped:+, }$n
-    done
-    rc=${rc//@SHIPPED@/$shipped}
+    # Fixed tokens first, then what comes from the user's configuration.
+    rc=${${${rc//@REGPORT@/${regs:+$(( port + 1 ))}}//@GITPORT@/${gitmirrors:+$(( port + 2 ))}}//@SHIPPED@/$shipped}
+    # The login time as late as can be: shipping can take minutes, and the
+    # shell on HOST reads the delay as clock skew.
+    rc=${rc//@NOW@/$EPOCHSECONDS}
+    rc=${${${rc//@REGISTRIES@/$regs}//@GITMIRRORS@/$gitmirrors}//@ORIGIN@/${HOST%%.*}}
+    wrap=${${${wrap//@REGISTRIES@/$regs}//@GITMIRRORS@/$gitmirrors}//@ORIGIN@/${HOST%%.*}}
     local dline='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1'
     [[ -n $shipdir ]] && dline="d=${(qq)shipdir}"
     # Run by sh on HOST: the files in a temp dir, links for the tools HOST

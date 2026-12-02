@@ -3647,4 +3647,51 @@ test_cache_image_opaque_artifact_is_skipped_not_fatal() {
   [[ $out == *"linux/arm64"* && $out == *"skipped 1 non-image artifact"* ]] || fail "out: $out"
 }
 
+# Final-review fixes.
+test_proxy_shell_login_time_is_taken_after_shipping() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  zmodload zsh/datetime
+  function _zc_yuppssh_ship() { /bin/sleep 2; REPLY=; reply=() }
+  local t0=$EPOCHSECONDS
+  local out=$(print 'echo N:$_yp_now:' exit | yuppssh-proxy-shell box 2>&1)
+  [[ $out =~ 'N:([0-9]+):' ]] || fail "no login time: $out"
+  local now=$match[1]
+  [[ $now == <-> ]] && (( now >= t0 + 2 )) || fail "login time $now not after shipping (t0 $t0): $out"
+}
+
+test_proxy_shell_probes_ports_after_shipping() {
+  load_conf --no-stubs
+  stub_proxy_shell
+  function _zc_yuppssh_ship() { print SHIP >> $SANDBOX/order; REPLY=; reply=() }
+  function _zc_yuppssh_ports_taken() { print PROBE >> $SANDBOX/order; reply=() }
+  print exit | yuppssh-proxy-shell box >/dev/null 2>&1
+  assert_eq "$(print -r -- $(<$SANDBOX/order))" "SHIP PROBE" order
+}
+
+test_docker_proxy_without_flock_or_registries_still_works() {
+  load_conf --no-stubs
+  stub_docker_cache
+  /bin/rm -f $STUB_BIN/flock
+  unset YUPPSSH_REGISTRIES
+  local out=$(cache_session docker-proxy-on 'test -e "$YUPPSSH_DOCKER_DROPIN" && echo DROPIN-THERE' docker-proxy-off 'test -e "$YUPPSSH_DOCKER_DROPIN" || echo DROPIN-GONE')
+  [[ $out == *rc1=0* && $out == *DROPIN-THERE* && $out == *rc3=0* && $out == *DROPIN-GONE* ]] || fail "$out"
+  [[ $out != *"no flock"* ]] || fail "complained: $out"
+}
+
+test_rc_unresolved_tokens_count_as_empty() {
+  load_conf --no-stubs
+  local rcf=$SANDBOX/rc.bash
+  /usr/bin/sed 's/@PORT@/3129/g; s/@ORIGIN@/box/g; s/@NOW@/1/g; s/@GITMIRRORS@//g; s/@GITPORT@//g' $REPO_DIR/share/yuppssh-proxy/rc.bash >| $rcf
+  local out=$(print 'echo R=[$_yp_registries] P=[$_yp_reg_port] S=[$_yp_shipped]' exit |
+    /usr/bin/env -i HOME=$SANDBOX PATH=/usr/bin:/bin /usr/bin/bash --rcfile $rcf -i 2>&1)
+  [[ $out == *"R=[] P=[] S=[]"* ]] || fail "$out"
+}
+
+test_dispatcher_help_limits_the_key_option_to_host_commands() {
+  load_conf
+  local out=$(yuppssh --help)
+  [[ $out != *"every command takes -i KEY"* && $out == *"commands that take a HOST accept -i KEY"* ]] || fail "$out"
+}
+
 run_all

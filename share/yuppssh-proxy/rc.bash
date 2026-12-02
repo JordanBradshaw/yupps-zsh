@@ -13,6 +13,9 @@ export YUPPSSH_PROXY=$_yp_url
 # cache here, forwarded; both empty without one.
 _yp_registries="@REGISTRIES@"
 _yp_reg_port=@REGPORT@
+# A shell that loaded an older yuppssh-proxy-shell leaves the placeholders.
+case $_yp_registries in @*@) _yp_registries= ;; esac
+case $_yp_reg_port in @*@) _yp_reg_port= ;; esac
 
 # The git cache on @ORIGIN@: KEY=PREFIX pairs (the cached URL prefixes, with
 # the cache's name for each host) and its port here, forwarded; both empty
@@ -63,6 +66,7 @@ fi
 # trailing space makes the word after sudo an alias).
 PATH=$_yp_dir/bin:$PATH
 _yp_shipped="@SHIPPED@"
+case $_yp_shipped in @*@) _yp_shipped= ;; esac
 if [ -d "$_yp_dir/tools/bin" ]; then
     PATH=$_yp_dir/bin:$_yp_dir/tools/bin:${PATH#"$_yp_dir/bin:"}
 fi
@@ -137,6 +141,12 @@ if command -v docker >/dev/null 2>&1; then
         case $max in '' | *[!0-9]*) max=5 ;; esac
         [ -n "$_yp_locked" ] && return 0
         if ! command -v flock >/dev/null 2>&1; then
+            # Without registries and without anyone else's journal, only the
+            # proxy drop-in changes (the journal's exclusive create keeps two
+            # sessions apart): no lock needed, as before the registry cache.
+            if [ -z "$_yp_registries" ] && { ! sudo test -e "$_yp_owner" || { _yp_owner_read && _yp_owner_is_me; }; }; then
+                return 0
+            fi
             echo "yuppssh-proxy: no flock on this host, so docker's setup cannot be changed safely; docker is left as it is" >&2
             return 1
         fi
