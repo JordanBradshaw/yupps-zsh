@@ -716,208 +716,7 @@ if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir @N@ $d"; else rm -rf "$d"; exit 
     return 0
 }
 
-##? _zc_yuppssh_jstr STRING - $REPLY is STRING as a JSON string, quotes included; fails on other control characters
-function _zc_yuppssh_jstr() {
-    local s=$1
-    s=${s//\\/\\\\}
-    s=${s//\"/\\\"}
-    s=${s//$'\n'/\\n}
-    s=${s//$'\t'/\\t}
-    s=${s//$'\r'/\\r}
-    [[ $s == *[[:cntrl:]]* ]] && return 1
-    REPLY=\"$s\"
-}
-
-##? _zc_yuppssh_valid_host NAME - succeed for a DNS name: labels of 1-63 letters, digits and -, not starting or ending with -, 253 characters at most; no port (the registries are on 443)
-function _zc_yuppssh_valid_host() {
-    emulate -L zsh
-    local h=$1 l
-    (( $#h && $#h <= 253 )) || return 1
-    [[ $h == (.*|*.|*..*) ]] && return 1
-    for l in "${(@s:.:)h}"; do
-        [[ $l =~ '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ]] || return 1
-    done
-}
-
-##? _zc_yuppssh_write_private FILE TEXT - write TEXT to FILE (mode 600) through a temp file next to it; FILE is untouched on a failure
-function _zc_yuppssh_write_private() {
-    emulate -L zsh
-    zmodload -F zsh/files b:zf_chmod b:zf_mv b:zf_rm
-    local tmp=$1.new.$$
-    ( umask 077; print -r -- $2 >| $tmp ) && zf_chmod 600 $tmp && zf_mv -f -- $tmp $1 && return 0
-    zf_rm -f -- $tmp
-    return 1
-}
-
-##? _zc_yuppssh_registry_config DIR PORT HOST... - print the config for zot on 127.0.0.1:PORT over TLS: a read-only (anonymous pulls only) on-demand cache of the registries HOST..., in that order, stored in DIR/zot
-function _zc_yuppssh_registry_config() {
-    emulate -L zsh
-    local dir=$1 port=$2 h regs= root cert key log creds
-    shift 2
-    _zc_yuppssh_jstr $dir/zot && root=$REPLY &&
-        _zc_yuppssh_jstr $dir/server.crt && cert=$REPLY &&
-        _zc_yuppssh_jstr $dir/server.key && key=$REPLY &&
-        _zc_yuppssh_jstr $dir/zot.log && log=$REPLY &&
-        _zc_yuppssh_jstr $dir/credentials.json && creds=$REPLY || return 1
-    for h in "$@"; do
-        _zc_yuppssh_jstr https://$h || return 1
-        regs+=${regs:+,}'
-        { "urls": ['$REPLY'], "onDemand": true, "tlsVerify": true }'
-    done
-    # docker2s2: keep the registries' Docker-format manifests (and digests) as is.
-    # accessControl: anyone on this machine may read; nothing may write (the
-    # cache fills itself through sync, which does not go through it).
-    print -r -- '{
-  "distSpecVersion": "1.1.1",
-  "storage": { "rootDirectory": '$root' },
-  "http": {
-    "address": "127.0.0.1",
-    "port": "'$port'",
-    "compat": ["docker2s2"],
-    "tls": { "cert": '$cert', "key": '$key' },
-    "accessControl": { "repositories": { "**": { "anonymousPolicy": ["read"] } } }
-  },
-  "log": { "level": "warn", "output": '$log' },
-  "extensions": {
-    "sync": {
-      "enable": true,
-      "credentialsFile": '$creds',
-      "registries": ['$regs'
-      ]
-    }
-  }
-}'
-}
-
-##? _zc_yuppssh_registry_ca BASE HOST... - make the local CA (BASE/ca, once) and a server cert for HOST... (BASE/registry), again when the list changes or the CA no longer verifies it; $REPLY is 1 if the cert is new, else 0
-function _zc_yuppssh_registry_ca() {
-    emulate -L zsh
-    local base=$1 ca=$1/ca reg=$1/registry t h old=
-    shift
-    local want=${(j: :)@}
-    (( ${+commands[openssl]} )) || return 1
-    zmodload -F zsh/files b:zf_mkdir b:zf_rm b:zf_mv b:zf_chmod
-    local um=$(umask)
-    umask 077
-    {
-        zf_mkdir -p -- $ca $reg || return 1
-        zf_chmod 700 $ca $reg || return 1
-        if [[ ! -s $ca/ca.key || ! -s $ca/ca.crt ]]; then
-            t=$ca/new.$$
-            {
-                command openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=yuppssh-proxy-ca \
-                    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
-                    -keyout $t.key -out $t.crt >/dev/null 2>&1 &&
-                    zf_chmod 600 $t.key $t.crt && zf_mv -f -- $t.key $ca/ca.key && zf_mv -f -- $t.crt $ca/ca.crt
-            } || { zf_rm -f -- $t.key $t.crt $ca/ca.key $ca/ca.crt; return 1 }
-            zf_rm -f -- $ca/ca.srl
-        fi
-        zf_chmod 600 $ca/ca.key || return 1
-        { old=$(<$reg/hosts) } 2>/dev/null
-        REPLY=0
-        if [[ $old == $want && -s $reg/server.crt && -s $reg/server.key ]] &&
-            command openssl verify -CAfile $ca/ca.crt $reg/server.crt >/dev/null 2>&1; then
-            zf_chmod 600 $reg/server.key || return 1
-            return 0
-        fi
-        t=$reg/new.$$
-        local -a san
-        for h in "$@"; do san+=(DNS:$h); done
-        print -r -- "subjectAltName=${(j:,:)san}
-extendedKeyUsage=serverAuth
-basicConstraints=CA:FALSE" >| $t.ext
-        {
-            command openssl req -newkey rsa:2048 -nodes -subj '/CN=yuppssh-proxy registry cache' \
-                -keyout $t.key -out $t.csr >/dev/null 2>&1 &&
-                command openssl x509 -req -in $t.csr -CA $ca/ca.crt -CAkey $ca/ca.key -CAcreateserial \
-                    -days 3650 -extfile $t.ext -out $t.crt >/dev/null 2>&1 &&
-                zf_chmod 600 $t.key $t.crt && zf_mv -f -- $t.key $reg/server.key && zf_mv -f -- $t.crt $reg/server.crt &&
-                _zc_yuppssh_write_private $reg/hosts $want
-        } || { zf_rm -f -- $t.key $t.crt $t.csr $t.ext $reg/hosts; return 1 }
-        zf_rm -f -- $t.csr $t.ext
-        REPLY=1
-    } always {
-        umask $um
-    }
-}
-
-##? _zc_yuppssh_registry_creds NAME DIR HOST... - write DIR/credentials.json (mode 600) for zot's sync from docker's config; warns for a HOST with none; $REPLY is 1 if the file changed, else 0
-function _zc_yuppssh_registry_creds() {
-    emulate -L zsh
-    local name=$1 dir=$2 cfg=${DOCKER_CONFIG:-$HOME/.docker}/config.json
-    shift 2
-    local h helper user pass out= got old= zero=00000000-0000-0000-0000-000000000000 k
-    zmodload -F zsh/files b:zf_mkdir b:zf_chmod
-    zf_mkdir -p -- $dir || return 1
-    zf_chmod 700 $dir || return 1
-    for h in "$@"; do
-        user= pass= helper=
-        if [[ -r $cfg ]] && (( ${+commands[jq]} )); then
-            helper=$(command jq -r --arg h $h '.credHelpers[$h] // .credsStore // empty' $cfg 2>/dev/null)
-            if [[ $helper =~ '^[A-Za-z0-9._-]+$' ]] && (( ${+commands[docker-credential-$helper]} )); then
-                got=$(print -r -- $h | command docker-credential-$helper get 2>/dev/null)
-                user=$(print -r -- $got | command jq -r '.Username // empty' 2>/dev/null)
-                pass=$(print -r -- $got | command jq -r '.Secret // empty' 2>/dev/null)
-            fi
-            if [[ -z $user || -z $pass ]]; then
-                user= pass=
-                for k in $h https://$h; do
-                    got=$(command jq -c --arg k $k '(.auths[$k] // {}) | if (.identitytoken // "") != "" then
-                        ((.auth // "") | (try @base64d catch "") | split(":") | .[0] // "") as $u |
-                        {u: (if $u == "" then "'$zero'" else $u end), p: .identitytoken}
-                      elif (.auth // "") != "" then (.auth | @base64d | capture("^(?<u>[^:]*):(?<p>.*)$"))
-                      else empty end' $cfg 2>/dev/null)
-                    if [[ -n $got ]]; then
-                        user=$(print -r -- $got | command jq -r '.u // .Username // empty')
-                        pass=$(print -r -- $got | command jq -r '.p // .Secret // empty')
-                        break
-                    fi
-                done
-            fi
-        fi
-        if [[ -z $user || -z $pass ]]; then
-            print -u2 "$name: no credentials for $h in ${cfg/#$HOME/~}; syncing anonymously (docker login $h; for Azure: az acr login -n NAME)"
-            continue
-        fi
-        out+=$(U=$user P=$pass command jq -nc --arg h $h '{($h): {username: env.U, password: env.P}}')$'\n'
-    done
-    if (( ${+commands[jq]} )); then
-        out=$(print -r -- $out | command jq -s 'add // {}')
-    else
-        out='{}'
-    fi
-    { old=$(<$dir/credentials.json) } 2>/dev/null
-    REPLY=0
-    if [[ $old == $out ]]; then
-        zf_chmod 600 $dir/credentials.json || return 1
-        return 0
-    fi
-    _zc_yuppssh_write_private $dir/credentials.json $out || return 1
-    REPLY=1
-}
-
-##? _zc_yuppssh_starttime PID - print when PID started (field 22 of /proc/PID/stat); fails if there is no such process
-function _zc_yuppssh_starttime() {
-    emulate -L zsh
-    local st
-    { st=$(</proc/$1/stat) } 2>/dev/null || return 1
-    st=(${(s: :)${st##*) }})
-    [[ -n $st[20] ]] && print -r -- $st[20]
-}
-
-##? _zc_yuppssh_is_zot PID CONF STARTFILE - succeed if PID is the process that STARTFILE names (by start time) and runs `zot serve CONF`
-function _zc_yuppssh_is_zot() {
-    emulate -L zsh
-    local -a cl
-    local a want now
-    { want=$(<$3) } 2>/dev/null
-    now=$(_zc_yuppssh_starttime $1) || return 1
-    [[ -n $want && $want == $now ]] || return 1
-    { while IFS= read -r -d '' a; do cl+=($a); done </proc/$1/cmdline } 2>/dev/null
-    (( $#cl >= 3 )) && [[ $cl[-2] == serve && $cl[-1] == $2 && ( $cl[1]:t == zot || $cl[2]:t == zot ) ]]
-}
-
-##? _zc_yuppssh_ports_taken HOST "PORT..." SSH_OPTS... - ask HOST (one ssh call, bash's /dev/tcp) which of the PORTs something listens on at 127.0.0.1; $reply is those ports (unknown counts as free)
+##? _zc_yuppssh_ports_taken HOST "PORT..." SSH_OPTS... - ask HOST (one ssh call, bash's /dev/tcp) which of the PORTs something listens on at 127.0.0.1; $reply is those ports (unknown counts as free); for yuppssh-proxy-shell hooks that forward extra ports
 function _zc_yuppssh_ports_taken() {
     emulate -L zsh
     local host=$1 ports=$2 out
@@ -930,237 +729,6 @@ function _zc_yuppssh_ports_taken() {
     for l in ${(f)out}; do
         [[ $l == "yuppssh-port-taken "<1-> ]] && reply+=(${l#yuppssh-port-taken })
     done
-}
-
-##? _zc_yuppssh_registry NAME - start zot over TLS as a cache of the registries in YUPPSSH_REGISTRIES (see _zc_yuppssh_registry_config), restarting it when its cert, credentials or config changed; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
-function _zc_yuppssh_registry() {
-    emulate -L zsh
-    local name=$1 port=${YUPPSSH_REGISTRY_PORT:-5443} rt=${XDG_RUNTIME_DIR:-/tmp}
-    local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh pid h
-    local dir=$base/registry pidfile=$rt/yuppssh-registry.pid portfile=$rt/yuppssh-registry.port startfile=$rt/yuppssh-registry.start
-    local -a hosts=(${=YUPPSSH_REGISTRIES})
-    (( $#hosts )) || return 1
-    if [[ $port != <1-65535> ]]; then
-        print -u2 "$name: YUPPSSH_REGISTRY_PORT=$port is not a port; registry cache off"
-        return 1
-    fi
-    for h in $hosts; do
-        if ! _zc_yuppssh_valid_host $h; then
-            print -u2 "$name: YUPPSSH_REGISTRIES: $h is not a host name (no ports: registries must be on 443); registry cache off"
-            return 1
-        fi
-    done
-    local cert_new creds_new
-    if (( ! ${+commands[zot]} )); then
-        print -u2 "$name: zot not found (https://github.com/project-zot/zot); registry cache off"
-        return 1
-    fi
-    if (( ! ${+commands[openssl]} )); then
-        print -u2 "$name: openssl not found; registry cache off"
-        return 1
-    fi
-    _zc_yuppssh_registry_ca $base $hosts || {
-        print -u2 "$name: could not make or secure the registry cache's certificate; registry cache off"
-        return 1
-    }
-    cert_new=$REPLY
-    _zc_yuppssh_registry_creds $name $dir $hosts || {
-        print -u2 "$name: could not set up the registry cache's credentials file in $dir; registry cache off"
-        return 1
-    }
-    creds_new=$REPLY
-    local conf old=
-    conf=$(_zc_yuppssh_registry_config $dir $port $hosts) || {
-        print -u2 "$name: could not make the registry cache's config; registry cache off"
-        return 1
-    }
-    { old=$(<$dir/zot.json) } 2>/dev/null
-    zmodload -F zsh/files b:zf_mkdir b:zf_rm
-    # A pid in the file that is not our zot (the pid was reused) is neither
-    # reused nor killed.
-    if pid=$(_zc_yuppssh_pid $pidfile) && _zc_yuppssh_is_zot $pid $dir/zot.json $startfile; then
-        if [[ $cert_new == 0 && $creds_new == 0 && $old == $conf ]]; then
-            REPLY=$port
-            return 0
-        fi
-        kill $pid 2>/dev/null
-        zmodload zsh/zselect
-        integer n
-        for (( n = 0; n < 50; n++ )); do
-            kill -0 $pid 2>/dev/null || break
-            zselect -t 10
-        done
-    fi
-    zf_rm -f -- $pidfile $portfile $startfile
-    zf_mkdir -p -- $dir/zot || return 1
-    print -r -- $conf >| $dir/zot.json || return 1
-    command zot serve $dir/zot.json </dev/null >/dev/null 2>&1 &!
-    pid=$!
-    print -r -- $pid >| $pidfile
-    print -r -- $port >| $portfile
-    print -r -- $(_zc_yuppssh_starttime $pid) >| $startfile
-    zmodload zsh/zselect
-    zselect -t 30
-    if ! kill -0 $pid 2>/dev/null; then
-        zf_rm -f -- $pidfile $portfile $startfile
-        print -u2 "$name: the registry cache's zot failed to listen on 127.0.0.1:$port (port in use? see $dir/zot.log; YUPPSSH_REGISTRY_PORT moves it); registry cache off"
-        return 1
-    fi
-    REPLY=$port
-}
-
-##? _zc_yuppssh_is_gitcache PID STARTFILE - succeed if PID is the process that STARTFILE names (by start time) and runs zc-git-cache
-function _zc_yuppssh_is_gitcache() {
-    emulate -L zsh
-    local -a cl
-    local a want now
-    { want=$(<$2) } 2>/dev/null
-    now=$(_zc_yuppssh_starttime $1) || return 1
-    [[ -n $want && $want == $now ]] || return 1
-    { while IFS= read -r -d '' a; do cl+=($a); done </proc/$1/cmdline } 2>/dev/null
-    (( $#cl >= 2 )) && [[ $cl[1]:t == zc-git-cache || $cl[2]:t == zc-git-cache ]]
-}
-
-##? _zc_yuppssh_rundir - $REPLY is the directory for runtime state: $XDG_RUNTIME_DIR, else a private per-user one under ${TMPDIR:-/tmp} (created mode 700; refused, with status 1, if it is not a real directory of yours with that mode)
-function _zc_yuppssh_rundir() {
-    emulate -L zsh
-    if [[ -n $XDG_RUNTIME_DIR ]]; then
-        REPLY=$XDG_RUNTIME_DIR
-        return 0
-    fi
-    zmodload -F zsh/stat b:zstat 2>/dev/null
-    local d=${TMPDIR:-/tmp}/yuppssh-$UID
-    [[ -e $d || -L $d ]] || command mkdir -m 700 -- $d 2>/dev/null
-    [[ -d $d && ! -L $d && -O $d && $(zstat -s +mode $d 2>/dev/null) == drwx------ ]] || return 1
-    REPLY=$d
-}
-
-##? _zc_yuppssh_gitcache_healthy PORT PID TOKEN - succeed if the server on 127.0.0.1:PORT answers its health request (within 1 s per read) with that pid and token
-function _zc_yuppssh_gitcache_healthy() {
-    emulate -L zsh
-    local port=$1 pid=$2 token=$3 fd l body
-    [[ -n $token ]] || return 1
-    zmodload zsh/net/tcp 2>/dev/null || return 1
-    ztcp 127.0.0.1 $port 2>/dev/null || return 1
-    fd=$REPLY
-    {
-        print -nu $fd -- $'GET /.yuppssh/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n'
-        while read -r -t 1 -u $fd l; do body+=$l; done
-    } always {
-        ztcp -c $fd
-    }
-    [[ $body == *"\"pid\": $pid,"* && $body == *"\"token\": \"$token\"}"* ]]
-}
-
-##? _zc_yuppssh_gitcache_run - the locked part of _zc_yuppssh_gitcache; reads that function's variables (zsh dynamic scope)
-function _zc_yuppssh_gitcache_run() {
-    local pid oldport old= ready n line token cpid ok=
-    { old=$(<$stored) } 2>/dev/null
-    if pid=$(_zc_yuppssh_pid $pidfile) && _zc_yuppssh_is_gitcache $pid $startfile; then
-        { oldport=$(<$portfile); token=$(<$tokenfile) } 2>/dev/null
-        if [[ $old == "$mirrors" && $oldport == $port ]] && _zc_yuppssh_gitcache_healthy $port $pid $token; then
-            REPLY=$port
-            return 0
-        fi
-        kill $pid 2>/dev/null
-        zmodload zsh/zselect
-        for (( n = 0; n < 50; n++ )); do
-            kill -0 $pid 2>/dev/null || break
-            zselect -t 10
-        done
-    fi
-    zf_rm -f -- $pidfile $portfile $startfile $stored $tokenfile
-    zf_mkdir -p -- $base/git || { print -u2 "$name: cannot create $base/git; git cache off"; return 1 }
-    ready=$rt/yuppssh-git-cache.ready.$$.$RANDOM
-    zf_rm -f -- $ready $ready.pid
-    command python3 $_zc_remote_bin/zc-git-cache --detach --ready $ready --port $port --root $base/git --log $base/git-cache.log $mirrors </dev/null >/dev/null 2>&1 &!
-    zmodload zsh/zselect
-    {
-        for (( n = 0; n < ${YUPPSSH_GIT_READY_TIMEOUT:-5} * 100; n++ )); do
-            [[ -s $ready ]] && break
-            zselect -t 10
-        done
-        { line=$(<$ready) } 2>/dev/null
-        if [[ $line == "listening 127.0.0.1:$port pid="<1->" token="?* ]]; then
-            cpid=${${line#* pid=}%% *} token=${line##* token=} ok=1
-        fi
-    } always {
-        # Failure or Ctrl-C before the server is published: stop it.
-        if [[ -z $ok ]]; then
-            { cpid=$(<$ready.pid) } 2>/dev/null
-            [[ $cpid == <1-> ]] && kill $cpid 2>/dev/null
-        fi
-        zf_rm -f -- $ready $ready.pid
-    }
-    if [[ -z $ok ]]; then
-        print -u2 "$name: the git cache failed to listen on 127.0.0.1:$port (port in use? find it with: ss -ltnp 'sport = :$port'; an old cache: pkill -f 'zc-git-cache .*--port $port'; YUPPSSH_GIT_PORT moves it); git cache off"
-        return 1
-    fi
-    print -r -- $cpid >| $pidfile
-    print -r -- $port >| $portfile
-    print -r -- $(_zc_yuppssh_starttime $cpid) >| $startfile
-    print -r -- $token >| $tokenfile
-    print -r -- "$mirrors" >| $stored
-    REPLY=$port
-}
-
-##? _zc_yuppssh_gitcache NAME - start the git cache (bin/zc-git-cache) for the prefixes in YUPPSSH_GIT_MIRRORS, restarting it when they changed or it does not answer; $REPLY is its port, $reply the KEY=PREFIX pairs. It stays up for later shells (a per-user lock serializes launches). Fails with a warning, never fatally
-function _zc_yuppssh_gitcache() {
-    emulate -L zsh
-    local name=$1 port=${YUPPSSH_GIT_PORT:-5052} rt
-    local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh p line
-
-    local stored=$base/git-cache.mirrors
-    local -a mirrors=(${=YUPPSSH_GIT_MIRRORS}) keys
-    reply=()
-    (( $#mirrors )) || return 1
-    if [[ $port != <1-65535> ]]; then
-        print -u2 "$name: YUPPSSH_GIT_PORT=$port is not a port; git cache off"
-        return 1
-    fi
-    port=$(( 10#$port ))
-    for p in $mirrors; do
-        if [[ ! $p =~ '^[A-Za-z0-9@._:/~+,-]+$' ]]; then
-            print -u2 "$name: YUPPSSH_GIT_MIRRORS: unsupported characters in a prefix; git cache off"
-            return 1
-        fi
-    done
-    if (( ! ${+commands[python3]} )) || (( ! ${+commands[git]} )) || [[ ! -x $(command git --exec-path 2>/dev/null)/git-http-backend ]]; then
-        print -u2 "$name: python3 and git (with git http-backend) are needed here; git cache off"
-        return 1
-    fi
-    keys=(${(f)"$(command python3 $_zc_remote_bin/zc-git-cache --keys $mirrors 2>/dev/null)"}) || true
-    if (( $#keys != $#mirrors )); then
-        print -u2 "$name: YUPPSSH_GIT_MIRRORS: a prefix has no host (git@host:, https://host/, ssh://user@host/); git cache off"
-        return 1
-    fi
-    reply=()
-    for line in $keys; do reply+=(${line%% *}=${line#* }); done
-    local -a keep=($reply)
-    local pidfile portfile startfile tokenfile
-    _zc_yuppssh_rundir || {
-        print -u2 "$name: ${TMPDIR:-/tmp}/yuppssh-$UID is not a private directory of yours; git cache off"
-        reply=()
-        return 1
-    }
-    rt=$REPLY pidfile=$REPLY/yuppssh-git-cache.pid portfile=$REPLY/yuppssh-git-cache.port startfile=$REPLY/yuppssh-git-cache.start tokenfile=$REPLY/yuppssh-git-cache.token
-    zmodload -F zsh/files b:zf_mkdir b:zf_rm
-    zmodload zsh/system
-    integer lockfd rc
-    : >>$rt/yuppssh-git-cache.lock
-    zsystem flock -t 15 -f lockfd $rt/yuppssh-git-cache.lock || {
-        print -u2 "$name: another yuppssh-proxy-shell holds the git cache lock; git cache off"
-        reply=()
-        return 1
-    }
-    {
-        _zc_yuppssh_gitcache_run
-        rc=$?
-    } always {
-        exec {lockfd}>&-
-    }
-    (( rc )) && reply=() || reply=($keep)
-    return rc
 }
 
 ##? yuppssh-proxy-shell [-i KEY] [-p PORT] [user@]HOST [SSH_ARGS...] - a shell on HOST (no internet of its own) that reaches the internet through this machine; exit it to close the proxy
@@ -1181,22 +749,12 @@ function _zc_yuppssh_gitcache() {
 ##? git or make missing on HOST (or a git without https) are shipped into the
 ##? session dir from ~/.cache/yuppssh/tools/ARCH, built once with chezmoi-deploy;
 ##? nothing stays on HOST.
-##? With YUPPSSH_GIT_MIRRORS (space-separated URL prefixes of a private git
-##? server, e.g. "git@git.example.com: https://git.example.com/"), python3 and
-##? git here, git fetch/clone/pull/submodules on HOST go through a read-only
-##? mirror cache here (127.0.0.1:${YUPPSSH_GIT_PORT:-5052}, left running; PORT+2
-##? on HOST; mirrors in ~/.local/share/yuppssh/git), so they keep working when
-##? this machine is offline once fetched. Remote URLs stay as they are (session-
-##? only GIT_CONFIG_* insteadOf); pushes go to the real remote. Not under
-##? sudo git (it drops the variables); git LFS objects are not cached.
-##? With YUPPSSH_REGISTRIES (space-separated private registry host names, e.g.
-##? registry.example.io) and zot and openssl here, docker-proxy-on also makes
-##? HOST's docker pull from those registries through a TLS zot cache here
-##? (127.0.0.1:${YUPPSSH_REGISTRY_PORT:-5443}, left running; PORT+1 on HOST):
-##? the names point at 127.0.0.1 in HOST's /etc/hosts, a local CA is trusted in
-##? /etc/docker/certs.d, and socat (needed on HOST) takes its port 443 there.
-##? Images pulled once stay available offline. The cache logs in with your
-##? docker config (docker login NAME; az acr login -n NAME) as the zot here.
+##? Hooks: the functions named in $yuppssh_proxy_hooks run after shipping, as
+##? HOOK HOST PORT SSH_OPTS...; they may add ssh options (e.g. -R forwards) to
+##? $yuppssh_fwd and files for the session dir to $yuppssh_files (relative
+##? path => text). rc.d/*.bash there are sourced by the shell's rcfile before
+##? its banner (with docker-proxy-on hooks: see share/yuppssh-proxy/rc.bash),
+##? wrap.d/*.sh by the tool wrappers. A failing hook is skipped with a warning.
 function yuppssh-proxy-shell() {
     emulate -L zsh
     [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
@@ -1227,9 +785,23 @@ function yuppssh-proxy-shell() {
     # Ctrl-C while shipping (a build can take minutes) must not leave gost up.
     local shipdir shipped= n
     zmodload -F zsh/files b:zf_rm
+    local -a yuppssh_fwd=() save_fwd
+    local -A yuppssh_files=() save_files
+    local hook
     {
         _zc_yuppssh_ship $host ${opts[-i]:+-i} ${opts[-i]} "$@"
         shipdir=$REPLY
+        local -a shipnames=($reply)
+        for hook in $yuppssh_proxy_hooks; do
+            save_fwd=($yuppssh_fwd) save_files=("${(@kv)yuppssh_files}")
+            if (( ! ${+functions[$hook]} )); then
+                print -u2 "yuppssh-proxy-shell: hook $hook is not a function; skipped"
+            elif ! $hook $host $port ${opts[-i]:+-i} ${opts[-i]} "$@"; then
+                print -u2 "yuppssh-proxy-shell: hook $hook failed; skipped"
+                yuppssh_fwd=($save_fwd) yuppssh_files=("${(@kv)save_files}")
+            fi
+        done
+        reply=($shipnames)
     } always {
         if (( TRY_BLOCK_ERROR )); then
             kill $pid 2>/dev/null
@@ -1240,50 +812,24 @@ function yuppssh-proxy-shell() {
         [[ $n == git && -n $_zc_yuppssh_shadow ]] && n+=" (this host's has no https)"
         shipped+=${shipped:+, }$n
     done
-    # Optional caches, each on its own HOST port: PORT+1 forwards to the TLS
-    # zot for the private registries, PORT+2 to the git cache. One ssh call
-    # asks which of those ports HOST already uses.
-    local regs= regpem= reg_port gitmirrors= git_port want=
-    local -a reg_fwd git_fwd taken
-    local want_reg= want_git=
-    [[ -n ${YUPPSSH_REGISTRIES//[[:space:]]/} ]] && want_reg=1
-    [[ -n ${YUPPSSH_GIT_MIRRORS//[[:space:]]/} ]] && want_git=1
-    if [[ -n $want_reg ]] && (( port > 65534 )); then
-        print -u2 "$0: PORT+1 is not a port; registry cache off (use a lower -p)"
-        want_reg=
-    fi
-    if [[ -n $want_git ]] && (( port > 65533 )); then
-        print -u2 "$0: PORT+2 is not a port; git cache off (use a lower -p)"
-        want_git=
-    fi
-    [[ -n $want_reg ]] && want+=" $(( port + 1 ))"
-    [[ -n $want_git ]] && want+=" $(( port + 2 ))"
-    _zc_yuppssh_ports_taken $host "${want# }" ${opts[-i]:+-i} ${opts[-i]} "$@"
-    taken=($reply)
-    if [[ -n $want_reg ]]; then
-        if (( ${taken[(Ie)$(( port + 1 ))]} )); then
-            print -u2 "$0: port $(( port + 1 )) on $host is in use; registry cache off (try another -p)"
-        elif _zc_yuppssh_registry $0; then
-            reg_port=$REPLY regs=${(j: :)${=YUPPSSH_REGISTRIES}}
-            regpem=$(<${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/ca/ca.crt)
-            reg_fwd=(-R 127.0.0.1:$(( port + 1 )):127.0.0.1:$reg_port)
-        fi
-    fi
-    if [[ -n $want_git ]]; then
-        if (( ${taken[(Ie)$(( port + 2 ))]} )); then
-            print -u2 "$0: port $(( port + 2 )) on $host is in use; git cache off (try another -p)"
-        elif _zc_yuppssh_gitcache $0; then
-            git_port=$REPLY gitmirrors=${(j: :)reply}
-            git_fwd=(-R 127.0.0.1:$(( port + 2 )):127.0.0.1:$git_port)
-        fi
-    fi
-    # Fixed tokens first, then what comes from the user's configuration.
-    rc=${${${rc//@REGPORT@/${regs:+$(( port + 1 ))}}//@GITPORT@/${gitmirrors:+$(( port + 2 ))}}//@SHIPPED@/$shipped}
+    # Fixed tokens first; the hooks' files are theirs, left as they are.
+    rc=${rc//@SHIPPED@/$shipped}
     # The login time as late as can be: shipping can take minutes, and the
     # shell on HOST reads the delay as clock skew.
     rc=${rc//@NOW@/$EPOCHSECONDS}
-    rc=${${${rc//@REGISTRIES@/$regs}//@GITMIRRORS@/$gitmirrors}//@ORIGIN@/${HOST%%.*}}
-    wrap=${${${wrap//@REGISTRIES@/$regs}//@GITMIRRORS@/$gitmirrors}//@ORIGIN@/${HOST%%.*}}
+    rc=${rc//@ORIGIN@/${HOST%%.*}}
+    wrap=${wrap//@ORIGIN@/${HOST%%.*}}
+    local files= f
+    for f in ${(ok)yuppssh_files}; do
+        if [[ ! $f =~ '^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)?$' ]]; then
+            print -u2 "yuppssh-proxy-shell: a hook's file $f is not a plain relative path; left out"
+            continue
+        fi
+        [[ $f == */* ]] && files+='mkdir -p "$d/'${f:h}'" &&
+'
+        files+='printf "%s\n" '${(qq)yuppssh_files[$f]}' >"$d/'$f'" &&
+'
+    done
     local dline='d=$(mktemp -d /tmp/yuppssh-proxy.XXXXXX) || exit 1'
     [[ -n $shipdir ]] && dline="d=${(qq)shipdir}"
     # Run by sh on HOST: the files in a temp dir, links for the tools HOST
@@ -1293,8 +839,7 @@ trap '\''rm -rf "$d"'\'' EXIT HUP INT TERM
 mkdir "$d/bin" "$d/docker" &&
 printf "%s\n" '${(qq)rc}' >"$d/rc" &&
 printf "%s\n" '${(qq)wrap}' >"$d/bin/.wrap" &&
-'${regpem:+'printf "%s\n" '${(qq)regpem}' >"$d/registry-ca.crt" &&
-'}'chmod 755 "$d/bin/.wrap" || exit 1
+'$files'chmod 755 "$d/bin/.wrap" || exit 1
 if [ -d "$d/tools/bin" ]; then PATH="$d/tools/bin:$PATH"; export PATH; fi
 for t in apt apt-get git curl wget pip pip3 podman docker; do
     command -v "$t" >/dev/null 2>&1 && ln -s .wrap "$d/bin/$t"
@@ -1306,7 +851,7 @@ bash --rcfile "$d/rc" -i'
     # Its own connection: on a shared one (ControlMaster) the -R forward
     # would outlive this shell.
     command ssh -A -t -o ControlPath=none -o ExitOnForwardFailure=yes \
-        -R 127.0.0.1:$port:127.0.0.1:$port $reg_fwd $git_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
+        -R 127.0.0.1:$port:127.0.0.1:$port $yuppssh_fwd ${opts[-i]:+-i} ${opts[-i]} "$@" $host "sh -c ${(qq)remote}"
     status_=$?
     if (( status_ == 255 )) && [[ -n $shipdir ]]; then
         _zc_yuppssh_aux $host "rm -rf ${(q)shipdir}" ${opts[-i]:+-i} ${opts[-i]} "$@" </dev/null >/dev/null 2>&1
@@ -1976,251 +1521,4 @@ function yuppssh-video() {
         yuppssh-pcap $pcap $host $filter -- "$@" 2> >(command grep -vE '^tcpdump: (listening on|data link type)' >&2) |
             command python3 $_zc_remote_bin/zc-udp-payload $port | command $player
     fi
-}
-
-##? _zc_yuppssh_cache_resolve BASE REL - print REL (a submodule URL) resolved against the superproject URL BASE like git does: each ../ drops BASE's last path component, ./ adds nothing; anything else is printed as is
-function _zc_yuppssh_cache_resolve() {
-    emulate -L zsh
-    local base=${1%/} rel=$2 head rpath
-    if [[ $rel != (./|../)* ]]; then
-        print -r -- $rel
-        return 0
-    fi
-    if [[ $base == *://* ]]; then
-        head=${base%%://*}://${${base#*://}%%/*}
-        rpath=${${base#*://}#*/}
-        [[ ${base#*://} == */* ]] || rpath=
-        head+=/
-    elif [[ $base == *:* ]]; then
-        head=${base%%:*}:
-        rpath=${base#*:}
-    else
-        return 1
-    fi
-    local -a parts=(${(s:/:)rpath})
-    while [[ $rel == (./|../)* ]]; do
-        if [[ $rel == ../* ]]; then
-            (( $#parts )) && parts[-1]=()
-            rel=${rel#../}
-        else
-            rel=${rel#./}
-        fi
-    done
-    print -r -- $head${(j:/:)parts}${parts:+/}$rel
-}
-
-##? _zc_yuppssh_cache_redact TEXT - print TEXT without the user:password@ part of any URL in it
-function _zc_yuppssh_cache_redact() {
-    emulate -L zsh
-    setopt extended_glob
-    print -r -- ${1//(#b)(:\/\/)[^\/[:space:]@]##@/$match[1]}
-}
-
-##? _zc_yuppssh_cache_urlencode PATH - print PATH percent-encoded byte by byte, keeping / and the unreserved characters
-function _zc_yuppssh_cache_urlencode() {
-    emulate -L zsh
-    local LC_ALL=C c out=
-    for c in ${(s::)1}; do
-        if [[ $c == [A-Za-z0-9._~/-] ]]; then
-            out+=$c
-        else
-            out+=$(printf '%%%02X' "'$c")
-        fi
-    done
-    print -r -- $out
-}
-
-##? _zc_yuppssh_cache_git PORT URL... - mirror each URL (under a YUPPSSH_GIT_MIRRORS prefix) and, recursively, the submodules named in .gitmodules on every branch, through the git cache on 127.0.0.1:PORT; prints each repository and its result; fails if one did not mirror
-function _zc_yuppssh_cache_git() {
-    emulate -L zsh
-    local port=$1 url key rpath up line ref blob sub name code shown gd refs out lt rc
-    local mdir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/git bad=0 reply_file
-    reply_file=$(command mktemp) || return 1
-    local -a queue=("${@[2,-1]}") mirrors=(${=YUPPSSH_GIT_MIRRORS}) lines
-    local -A seen blobs
-    while (( $#queue )); do
-        url=$queue[1]
-        queue[1]=()
-        lines=(${(f)"$(command python3 $_zc_remote_bin/zc-git-cache --map $url $mirrors 2>/dev/null)"})
-        key= rpath=
-        for line in $lines; do
-            [[ $line == key=* ]] && key=${line#key=}
-            [[ $line == path=* ]] && rpath=${line#path=}
-        done
-        if [[ -z $key || -z $rpath ]]; then
-            print -r -- "skip  $(_zc_yuppssh_cache_redact $url) (not under YUPPSSH_GIT_MIRRORS)"
-            bad=1
-            continue
-        fi
-        (( ${+seen[$key/$rpath]} )) && continue
-        seen[$key/$rpath]=1
-        code=$(command curl -gsS -o $reply_file -w '%{http_code}' \
-            "http://127.0.0.1:$port/.yuppssh/refresh/$key/$(_zc_yuppssh_cache_urlencode $rpath)?confirm=1" 2>&1)
-        shown=$(_zc_yuppssh_cache_redact $url)
-        if [[ $code != 200 ]]; then
-            print -r -- "FAIL  $shown: HTTP $code $(_zc_yuppssh_cache_redact "$(command head -c 200 $reply_file 2>/dev/null)")"
-            bad=1
-            continue
-        fi
-        if [[ $(<$reply_file) == stale ]]; then
-            print -r -- "FAIL  $shown: stale: upstream unreachable (serving the last copy)"
-            bad=1
-        else
-            print -r -- "ok    $shown"
-        fi
-        gd=$mdir/$key/$rpath.git
-        refs=$(command git -C $gd for-each-ref --format='%(refname)' refs/heads 2>&1) || {
-            print -r -- "FAIL  $shown: cannot list branches: $(_zc_yuppssh_cache_redact "$refs")"
-            bad=1
-            continue
-        }
-        for ref in ${(f)refs}; do
-            lt=$(command git -C $gd ls-tree "$ref" -- .gitmodules 2>&1) || {
-                print -r -- "FAIL  $shown: cannot read ${ref#refs/heads/}: $(_zc_yuppssh_cache_redact "$lt")"
-                bad=1
-                continue
-            }
-            [[ -n $lt ]] || continue
-            blob=${${(s: :)${lt%%$'\t'*}}[3]}
-            (( ${+blobs["$url $blob"]} )) && continue
-            blobs["$url $blob"]=1
-            out=$(command git -C $gd config -z --blob $blob --get-regexp '^submodule\..*\.url$' 2>&1; print -n "x$?")
-            rc=${out##*x}
-            out=${out%x*}
-            if (( rc > 1 )) || [[ $out != *$'\0'* && -n $out ]]; then
-                print -r -- "FAIL  $shown: bad .gitmodules on ${ref#refs/heads/}: $(_zc_yuppssh_cache_redact "$out")"
-                bad=1
-                continue
-            fi
-            for line in ${(0)out}; do
-                [[ -n $line ]] || continue
-                sub=${line#*$'\n'}
-                sub=$(_zc_yuppssh_cache_resolve $url $sub) || continue
-                queue+=($sub)
-            done
-        done
-    done
-    command rm -f -- $reply_file
-    return bad
-}
-
-##? _zc_yuppssh_cache_dir_size DIR - print DIR's disk use (du -sh), or - if it is missing
-function _zc_yuppssh_cache_dir_size() {
-    emulate -L zsh
-    [[ -d $1 ]] || { print -r -- -; return }
-    print -r -- ${$(command du -sh -- $1 2>/dev/null)%%[[:space:]]*}
-}
-
-##? _zc_yuppssh_cache_status - print whether the registry and git caches run, their ports, what they hold and its size
-function _zc_yuppssh_cache_status() {
-    emulate -L zsh
-    zmodload -F zsh/stat b:zstat 2>/dev/null
-    zmodload -F zsh/datetime b:strftime 2>/dev/null
-    local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh rt=${XDG_RUNTIME_DIR:-/tmp} pid port token state
-    local ca=$base/ca/ca.crt
-    local -a hosts=(${=YUPPSSH_REGISTRIES}) mirrors=(${=YUPPSSH_GIT_MIRRORS})
-    state=down
-    port=${YUPPSSH_REGISTRY_PORT:-5443}
-    if pid=$(_zc_yuppssh_pid $rt/yuppssh-registry.pid) && _zc_yuppssh_is_zot $pid $base/registry/zot.json $rt/yuppssh-registry.start; then
-        state=up
-        { port=$(<$rt/yuppssh-registry.port) } 2>/dev/null
-    fi
-    print -r -- "registry cache: $state, 127.0.0.1:$port${hosts:+, for ${(j:, :)hosts}}, $(_zc_yuppssh_cache_dir_size $base/registry/zot)"
-    if [[ $state == up && -f $ca ]] && (( ${+commands[python3]} )); then
-        local out
-        if out=$(command python3 $_zc_remote_bin/zc-registry-prefetch --port $port --cacert $ca --server ${hosts[1]:-localhost} --list 2>&1); then
-            [[ -n $out ]] && print -r -- "${(F)${(f)out}/#/  }"
-        else
-            print -r -- "  cannot list cached images: ${out:-failed}"
-        fi
-    fi
-    state=down
-    port=${YUPPSSH_GIT_PORT:-5052}
-    local d
-    if _zc_yuppssh_rundir && pid=$(_zc_yuppssh_pid $REPLY/yuppssh-git-cache.pid) && _zc_yuppssh_is_gitcache $pid $REPLY/yuppssh-git-cache.start; then
-        { port=$(<$REPLY/yuppssh-git-cache.port); token=$(<$REPLY/yuppssh-git-cache.token) } 2>/dev/null
-        _zc_yuppssh_gitcache_healthy $port $pid $token && state=up
-    fi
-    print -r -- "git cache: $state, 127.0.0.1:$port${mirrors:+, for ${(j:, :)${(f)"$(_zc_yuppssh_cache_redact ${(pj:\n:)mirrors})"}}}, $(_zc_yuppssh_cache_dir_size $base/git)"
-    local -a repos=($base/git/*/**/*.git(/N))
-    local t
-    for d in $repos; do
-        [[ -d $d/objects ]] || continue
-        t=$(zstat +mtime $d/FETCH_HEAD 2>/dev/null) || t=$(zstat +mtime $d/HEAD 2>/dev/null) || t=
-        print -r -- "  ${${d#$base/git/}%.git}  fetched ${${t:+$(strftime '%Y-%m-%d %H:%M' $t)}:-never}"
-    done
-}
-
-##? yuppssh-cache [status | git URL... | image [--platform OS/ARCH] REF...] - fill (or show) the offline caches yuppssh-proxy-shell serves
-##? status  (default) whether the registry and git caches run, their ports,
-##?         the repositories and images they hold, last fetch times, disk use
-##? git URL...  mirror each repository and, from .gitmodules on every branch,
-##?         its submodules (relative URLs resolved like git), through the git
-##?         cache; URL must be under a YUPPSSH_GIT_MIRRORS prefix
-##? image REF...  pull each image through the registry cache so it works
-##?         offline: the index, every platform's manifest, config and layers;
-##?         REF is HOST/REPO[:TAG|@DIGEST] (tag latest) with HOST in
-##?         YUPPSSH_REGISTRIES; --platform linux/arm64 limits the platforms
-##? Starts the cache it needs if it is not running (as yuppssh-proxy-shell does).
-function yuppssh-cache() {
-    emulate -L zsh
-    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
-    local usage='usage: yuppssh-cache [status | git URL... | image [--platform OS/ARCH] REF...]'
-    local cmd=${1:-status}
-    (( $# )) && shift
-    case $cmd in
-    status)
-        (( ! $# )) || { print -u2 -r -- $usage; return 2 }
-        _zc_yuppssh_cache_status
-        ;;
-    git)
-        (( $# )) || { print -u2 -r -- $usage; return 2 }
-        if [[ -z ${YUPPSSH_GIT_MIRRORS//[[:space:]]/} ]]; then
-            print -u2 "$0: YUPPSSH_GIT_MIRRORS is empty (space-separated URL prefixes of the git server)"
-            return 1
-        fi
-        local u
-        for u in "$@"; do
-            [[ $u == -* ]] && { print -u2 -r -- $usage; return 2 }
-        done
-        (( ${+commands[curl]} )) || { print -u2 "$0: curl not found"; return 127 }
-        _zc_yuppssh_gitcache $0 || return 1
-        _zc_yuppssh_cache_git $REPLY "$@"
-        ;;
-    image)
-        local -A opts
-        zparseopts -D -F -A opts -platform: 2>/dev/null || { print -u2 -r -- $usage; return 2 }
-        (( $# )) || { print -u2 -r -- $usage; return 2 }
-        if [[ -z ${YUPPSSH_REGISTRIES//[[:space:]]/} ]]; then
-            print -u2 "$0: YUPPSSH_REGISTRIES is empty (space-separated registry host names)"
-            return 1
-        fi
-        (( ${+commands[python3]} )) || { print -u2 "$0: python3 not found"; return 127 }
-        local -a hosts=(${=YUPPSSH_REGISTRIES}) refs
-        local r h ok
-        for r in "$@"; do
-            ok=
-            for h in $hosts; do
-                if [[ $r == $h/?* ]]; then
-                    refs+=(${r#$h/}) ok=1
-                    break
-                fi
-            done
-            if [[ -z $ok ]]; then
-                print -u2 -r -- "$0: $r is not on a registry in YUPPSSH_REGISTRIES"
-                return 1
-            fi
-        done
-        _zc_yuppssh_registry $0 || return 1
-        local -a plat
-        [[ -n ${opts[--platform]#=} ]] && plat=(--platform ${opts[--platform]#=})
-        command python3 $_zc_remote_bin/zc-registry-prefetch --port $REPLY \
-            --cacert ${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/ca/ca.crt --server $hosts[1] \
-            $plat $refs
-        ;;
-    *)
-        print -u2 -r -- $usage
-        return 2
-        ;;
-    esac
 }

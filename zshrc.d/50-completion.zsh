@@ -288,18 +288,6 @@ function _zc_yuppssh_video() {
     '*:ssh argument:_files'
 }
 
-function _zc_yuppssh_cache() {
-  local -a sub=(status git image)
-  if (( CURRENT == 2 )); then
-    _describe -t commands 'yuppssh-cache command' sub
-    return
-  fi
-  case $words[2] in
-    image) _arguments -S '--platform=[only this platform]:platform:(linux/amd64 linux/arm64 linux/arm/v7)' '*:image' ;;
-    git) _message 'repository URL' ;;
-  esac
-}
-
 # yuppssh COMMAND: the yuppssh-* functions, then COMMAND's own completion.
 function _zc_yuppssh() {
   if (( CURRENT == 2 )); then
@@ -351,7 +339,6 @@ function _zc_completion_setup() {
   compdef _zc_yuppssh_mount yuppssh-mount
   compdef _zc_yuppssh_ros yuppssh-ros
   compdef _zc_yuppssh_video yuppssh-video
-  compdef _zc_yuppssh_cache yuppssh-cache
   # systemd ships _journalctl only next to a system zsh; zssh bundles lack it.
   (( ${+_comps[journalctl]} )) && compdef sj=journalctl
   compdef _precommand ineachdir

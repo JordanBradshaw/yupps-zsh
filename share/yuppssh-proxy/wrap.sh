@@ -6,9 +6,6 @@ tool=${0##*/} dir=${0%/*}
 PATH=$(printf '%s' ":$PATH:" | sed "s|:$dir:|:|g; s|^:||; s|:\$||")
 url=http://127.0.0.1:@PORT@
 dropin=${YUPPSSH_DOCKER_DROPIN:-/etc/systemd/system/docker.service.d/yuppssh-proxy.conf}
-hosts=${YUPPSSH_HOSTS_FILE:-/etc/hosts}
-registries="@REGISTRIES@"
-gitmirrors="@GITMIRRORS@"
 case $tool in
     apt | apt-get)
         note="its proxy options ($url)"
@@ -22,64 +19,25 @@ case $tool in
             note="the docker daemon's proxy (docker-proxy-off undoes it)"
         else
             note="nothing: the daemon pulls; run docker-proxy-on first"
-        fi
-        if [ -n "$registries" ] && [ -e "$dropin" ] && grep -q '# yuppssh-proxy ' "$hosts" 2>/dev/null; then
-            note="$note; $registries from the registry cache"
         fi ;;
     *)
         if [ -n "${https_proxy:-}" ]; then
             note="https_proxy=$https_proxy"
             [ "$tool" = git ] && [ -n "${GIT_SSH_COMMAND:-}" ] && note="$note and GIT_SSH_COMMAND"
-            [ "$tool" = git ] && [ -n "$gitmirrors" ] && [ -n "${GIT_CONFIG_COUNT:-}" ] && note="$note; fetches via the git cache on @ORIGIN@"
         else
             note="nothing: no proxy variables here (sudo drops them; use sudo -E)"
         fi ;;
 esac
+# Snippets a yuppssh-proxy-shell hook added: they see $tool, $note, $dir and
+# the arguments, and may change $note and the environment.
+for snip in "${dir%/bin}"/wrap.d/*.sh; do
+    [ -r "$snip" ] && . "$snip"
+done
 c= n=
 if [ -t 2 ]; then
     c=$(printf '\033[1;33m') n=$(printf '\033[0m')
 fi
 printf '%s[yuppssh-proxy]%s %s via %s\n' "$c" "$n" "$tool" "$note" >&2
-# git push: without the cache's insteadOf entries (rc.bash: BASE entries
-# before them, N of them), so a push URL set by hand (remote.NAME.pushurl) that
-# matches a cached prefix is not sent to the cache. Entries added after them
-# are kept, shifted down.
-if [ "$tool" = git ] && [ -n "${YUPPSSH_GIT_CONFIG_BASE:-}" ] && [ -n "${YUPPSSH_GIT_CONFIG_N:-}" ]; then
-    sub= skip=
-    for a in "$@"; do
-        if [ -n "$skip" ]; then skip=; continue; fi
-        case $a in
-            -C | -c | --git-dir | --work-tree | --namespace | --super-prefix | --config-env | --attr-source | --shallow-file) skip=1 ;;
-            -*) ;;
-            *) sub=$a; break ;;
-        esac
-    done
-    if [ "$sub" = push ]; then
-        b=$YUPPSSH_GIT_CONFIG_BASE n=$YUPPSSH_GIT_CONFIG_N t=${GIT_CONFIG_COUNT:-}
-        case $b$n$t in *[!0-9]* | '') ;; *)
-            eval "k=\${GIT_CONFIG_KEY_$b:-}"
-            if [ "$t" -ge $((b + n)) ] && [ "$n" -gt 0 ] && case $k in url.http://127.0.0.1:*) true ;; *) false ;; esac; then
-                i=$((b + n))
-                while [ "$i" -lt "$t" ]; do
-                    j=$((i - n))
-                    eval "GIT_CONFIG_KEY_$j=\$GIT_CONFIG_KEY_$i GIT_CONFIG_VALUE_$j=\$GIT_CONFIG_VALUE_$i; export GIT_CONFIG_KEY_$j GIT_CONFIG_VALUE_$j"
-                    i=$((i + 1))
-                done
-                i=$((t - n))
-                while [ "$i" -lt "$t" ]; do
-                    unset "GIT_CONFIG_KEY_$i" "GIT_CONFIG_VALUE_$i"
-                    i=$((i + 1))
-                done
-                if [ $((t - n)) -eq 0 ]; then
-                    unset GIT_CONFIG_COUNT
-                else
-                    GIT_CONFIG_COUNT=$((t - n))
-                    export GIT_CONFIG_COUNT
-                fi
-            fi ;;
-        esac
-    fi
-fi
 # A shipped tool is the sibling tools/bin/TOOL, whatever PATH sudo left.
 shipped=${dir%/bin}/tools/bin/$tool
 if [ -x "$shipped" ]; then
