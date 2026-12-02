@@ -9,6 +9,7 @@
 typeset -g REPO_DIR=${0:A:h:h}
 typeset -g CONF=$REPO_DIR/functions.d/26-functions-remote.zsh
 typeset -g ZSH_BIN=$(whence -p zsh)
+typeset -g REAL_ZOT=$(whence -p zot)
 source $REPO_DIR/tests/lib.zsh
 
 # load_conf [--no-stubs | TOOL...]: stub TOOLs (default: all of them) and
@@ -1058,11 +1059,12 @@ stub_docker_cache() {
 case "$*" in restart*) [ -e '$SANDBOX'/restart-fails ] && { /bin/rm -f '$SANDBOX'/restart-fails; exit 1; } ;; esac
 exit 0'
   local t
-  for t in cp mv tee; do
+  for t in cp mv tee test head cut sed grep tr tail wc rmdir kill sleep; do
     [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
   done
   /bin/mkdir -p $SANDBOX/etc
   export YUPPSSH_DOCKER_JSON=$SANDBOX/etc/daemon.json YUPPSSH_DOCKER_DROPIN=$SANDBOX/etc/dropin.conf
+  export YUPPSSH_OWNER_FILE=$SANDBOX/etc/owner
 }
 
 # Run COMMANDS in a proxy shell on box, snapshotting daemon.json after each
@@ -1887,7 +1889,7 @@ stub_registry_tools() {
   for t in openssl jq wc; do
     /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
   done
-  stub_cmd zot 'echo "$*" >> '$SANDBOX'/zot.log; exec /bin/sleep 30'
+  stub_cmd zot 'echo "$*" >> '$SANDBOX'/zot.log; /bin/sleep 30'
   export XDG_DATA_HOME=$SANDBOX/data DOCKER_CONFIG=$SANDBOX/docker
   export XDG_RUNTIME_DIR=$SANDBOX
   /bin/mkdir -p $DOCKER_CONFIG
@@ -2021,7 +2023,7 @@ test_registry_unusable_is_not_fatal() {
   local err
   YUPPSSH_REGISTRIES= _zc_yuppssh_registry n 2>&1; assert_eq $? 1 "unset"
   err=$(YUPPSSH_REGISTRIES="bad_host" _zc_yuppssh_registry n 2>&1)
-  [[ $err == *"n: YUPPSSH_REGISTRIES: bad_host is not a host name; registry cache off"* ]] || fail "name: $err"
+  [[ $err == *"n: YUPPSSH_REGISTRIES: bad_host is not a host name (no ports: registries must be on 443); registry cache off"* ]] || fail "name: $err"
   err=$(YUPPSSH_REGISTRY_PORT=x YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>&1)
   [[ $err == *"n: YUPPSSH_REGISTRY_PORT=x is not a port; registry cache off"* ]] || fail "port: $err"
   /bin/rm -f $STUB_BIN/zot
@@ -2042,7 +2044,7 @@ test_registry_unusable_is_not_fatal() {
 stub_registry_host() {
   stub_docker_cache
   local t
-  for t in rmdir tail kill sleep tr sort cksum find base64 wc; do
+  for t in rmdir tail kill sleep tr sort cksum find base64 wc head cut sed grep cmp; do
     [[ -x /usr/bin/$t ]] && /bin/ln -sf /usr/bin/$t $STUB_BIN/$t
   done
   stub_cmd socat 'echo "$*" > '$SANDBOX'/socat.log
@@ -2061,6 +2063,7 @@ reg_state() {
   print -r -- "hosts:$(/usr/bin/cksum <$YUPPSSH_HOSTS_FILE)"
   print -r -- "certs:$(/usr/bin/find $YUPPSSH_DOCKER_CERTS 2>&1 | /usr/bin/sort | tr '\n' ' ')"
   print -r -- "pid:$([[ -e $YUPPSSH_REGISTRY_PIDFILE ]] && echo present)"
+  print -r -- "owner:$([[ -e $YUPPSSH_OWNER_FILE ]] && echo present)"
 }
 
 test_registry_proxy_shell_forwards_and_ships_ca() {
@@ -2131,45 +2134,183 @@ test_registry_exit_undoes_it() {
   [[ ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in left"
 }
 
-test_registry_on_recovers_stale_state() {
+# owner_line PID DIR: the first record of a live (or, with START, other) owner.
+owner_start() { /usr/bin/sed 's/.*) //' /proc/$1/stat | /usr/bin/cut -d' ' -f20 }
+
+test_registry_on_recovers_state_of_a_dead_owner() {
   load_conf --no-stubs
   stub_registry_host
-  local before=$(reg_state)
-  # What a dropped session leaves: hosts line, certs, and a running socat.
-  print -r -- '127.0.0.1 registry.example.io # yuppssh-proxy' >> $YUPPSSH_HOSTS_FILE
+  # What a dropped session left: records, hosts line, certs, a running relay.
+  local line='127.0.0.1 registry.example.io # yuppssh-proxy'
+  print -r -- $line >> $YUPPSSH_HOSTS_FILE
   /bin/mkdir -p $YUPPSSH_DOCKER_CERTS/registry.example.io $YUPPSSH_DOCKER_CERTS/mine.example.io
   print old >| $YUPPSSH_DOCKER_CERTS/registry.example.io/yuppssh-proxy.crt
   print keep >| $YUPPSSH_DOCKER_CERTS/mine.example.io/yuppssh-proxy.crt
   print keep >| $YUPPSSH_DOCKER_CERTS/mine.example.io/other.crt
-  $STUB_BIN/socat old &!
+  $STUB_BIN/socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:4001 &!
   local stale=$!
-  print -r -- $stale >| $YUPPSSH_REGISTRY_PIDFILE
   /bin/sleep 0.3
-  local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on; echo "STALE=$(cat $YUPPSSH_REGISTRY_PIDFILE)"; ls $YUPPSSH_DOCKER_CERTS/mine.example.io > '$SANDBOX'/mine.on')
+  print -r -- $stale >| $YUPPSSH_REGISTRY_PIDFILE
+  print -r -- "owner 99999999 1 $SANDBOX/gone
+certsroot $YUPPSSH_DOCKER_CERTS
+certdir $YUPPSSH_DOCKER_CERTS/registry.example.io
+certfile $YUPPSSH_DOCKER_CERTS/registry.example.io/yuppssh-proxy.crt
+hostsline $line
+relay 4001
+dropin 1" >| $YUPPSSH_OWNER_FILE
+  print '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on; echo "STALE=$(cat $YUPPSSH_REGISTRY_PIDFILE)"; echo "OWNER=$(head -n1 $YUPPSSH_OWNER_FILE)"')
   [[ $out == *rc1=0* ]] || fail "status: $out"
   assert_eq "$(grep -c yuppssh-proxy $SANDBOX/hosts.on)" 1 "one hosts line"
   [[ $out == *"STALE=$stale"* ]] && fail "pidfile not replaced"
+  [[ $out == *"OWNER=owner "[0-9]*" "[0-9]*" /tmp/yuppssh-proxy."* ]] || fail "new owner: $out"
   /bin/sleep 0.2
   kill -0 $stale 2>/dev/null && { kill $stale; fail "stale socat still running" }
-  assert_eq "$(<$SANDBOX/mine.on)" "other.crt" "stale removal touches only our file name"
   assert_eq "$(grep -c yuppssh-proxy $YUPPSSH_HOSTS_FILE)" 0 "hosts clean after exit"
   [[ ! -d $YUPPSSH_DOCKER_CERTS/registry.example.io ]] || fail "emptied cert dir left"
-  [[ -e $YUPPSSH_DOCKER_CERTS/mine.example.io/other.crt ]] || fail "other cert removed"
-  [[ ! -e $YUPPSSH_REGISTRY_PIDFILE ]] || fail "pidfile left"
+  [[ -e $YUPPSSH_DOCKER_CERTS/mine.example.io/yuppssh-proxy.crt && -e $YUPPSSH_DOCKER_CERTS/mine.example.io/other.crt ]] || fail "unrecorded certs removed"
+  [[ ! -e $YUPPSSH_OWNER_FILE && ! -e $YUPPSSH_REGISTRY_PIDFILE && ! -e $YUPPSSH_DOCKER_DROPIN ]] || fail "record, pidfile or drop-in left"
 }
 
-test_registry_stale_pid_not_socat_is_not_killed() {
+test_registry_on_with_dead_owner_by_start_time_or_dir() {
   load_conf --no-stubs
   stub_registry_host
   /bin/sleep 30 &!
   local other=$!
-  print -r -- $other >| $YUPPSSH_REGISTRY_PIDFILE
+  # Same pid, other start time (pid reuse); and a live pid whose session dir is gone.
+  print -r -- "owner $other 1 $SANDBOX" >| $YUPPSSH_OWNER_FILE
   local out=$(cache_session docker-proxy-on)
-  local alive=0
-  kill -0 $other 2>/dev/null && alive=1
+  [[ $out == *rc1=0* ]] || fail "start time: $out"
+  print -r -- "owner $other $(owner_start $other) $SANDBOX/gone" >| $YUPPSSH_OWNER_FILE
+  out=$(cache_session docker-proxy-on)
   kill $other 2>/dev/null
-  [[ $alive == 1 ]] || fail "killed a process that is not socat"
+  [[ $out == *rc1=0* ]] || fail "dir: $out"
+}
+
+test_registry_live_owner_is_left_alone() {
+  load_conf --no-stubs
+  stub_registry_host
+  /bin/sleep 30 &!
+  local other=$!
+  local rec="owner $other $(owner_start $other) $SANDBOX"
+  local line='127.0.0.1 registry.example.io # yuppssh-proxy'
+  print -r -- $line >> $YUPPSSH_HOSTS_FILE
+  print -r -- "$rec
+hostsline $line
+dropin 1" >| $YUPPSSH_OWNER_FILE
+  print '[Service]' >| $YUPPSSH_DOCKER_DROPIN
+  local h=$(/usr/bin/cksum <$YUPPSSH_HOSTS_FILE) o=$(/usr/bin/cksum <$YUPPSSH_OWNER_FILE)
+  local out=$(cache_session docker-proxy-on docker-proxy-off)
+  kill $other 2>/dev/null
+  [[ $out == *rc1=1* && $out == *rc2=1* ]] || fail "status: $out"
+  [[ $out == *"docker-proxy-on: another yuppssh-proxy session ($SANDBOX, pid $other) has the docker daemon set up"* ]] || fail "on message: $out"
+  [[ $out == *"docker-proxy-off: another yuppssh-proxy session ($SANDBOX, pid $other) set docker up; left as it is"* ]] || fail "off message: $out"
+  assert_eq "$(/usr/bin/cksum <$YUPPSSH_HOSTS_FILE)" $h "hosts"
+  assert_eq "$(/usr/bin/cksum <$YUPPSSH_OWNER_FILE)" $o "record"
+  [[ -e $YUPPSSH_DOCKER_DROPIN ]] || fail "drop-in removed"
+  [[ ! -e $SANDBOX/systemctl.log ]] || fail "restarted docker"
+}
+
+test_registry_exit_after_losing_ownership_undoes_nothing() {
+  load_conf --no-stubs
+  stub_registry_host
+  /bin/sleep 30 &!
+  local other=$!
+  local rec="owner $other $(owner_start $other) $SANDBOX"
+  local out=$(cache_session docker-proxy-on "printf '%s\n' '$rec' >| \$YUPPSSH_OWNER_FILE")
+  kill $other 2>/dev/null
   [[ $out == *rc1=0* ]] || fail "status: $out"
+  assert_eq "$(grep -c '# yuppssh-proxy$' $YUPPSSH_HOSTS_FILE)" 1 "the other session's hosts line"
+  [[ -e $YUPPSSH_DOCKER_DROPIN && -e $YUPPSSH_OWNER_FILE ]] || fail "undid another session's setup"
+  local p=$(<$YUPPSSH_REGISTRY_PIDFILE)
+  kill -0 $p 2>/dev/null || fail "relay killed"
+  kill $p
+}
+
+test_registry_relay_that_is_not_ours_is_not_killed() {
+  load_conf --no-stubs
+  stub_registry_host
+  /bin/sleep 30 &!
+  local other=$!
+  $STUB_BIN/socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:9999 &!
+  local lookalike=$!
+  /bin/sleep 0.3
+  local pf
+  for pf in $other $lookalike; do
+    print -r -- $pf >| $YUPPSSH_REGISTRY_PIDFILE
+    print -r -- "owner 99999999 1 $SANDBOX/gone
+relay 4001" >| $YUPPSSH_OWNER_FILE
+    local out=$(cache_session docker-proxy-on)
+    [[ $out == *rc1=0* ]] || fail "status: $out"
+    kill -0 $pf 2>/dev/null || fail "killed $pf, which is not our relay"
+  done
+  kill $other $lookalike 2>/dev/null
+}
+
+test_registry_relay_pidfile_failure_kills_the_relay() {
+  load_conf --no-stubs
+  stub_registry_host
+  stub_cmd socat 'echo $$ > '$SANDBOX'/socat.pid
+while :; do /bin/sleep 1; done'
+  export YUPPSSH_REGISTRY_PIDFILE=$SANDBOX/etc/no-such-dir/relay.pid
+  local before=$(reg_state)
+  local out=$(cache_session docker-proxy-on)
+  [[ $out == *rc1=0* && $out == *"registry cache skipped"* ]] || fail "status: $out"
+  /bin/sleep 0.3
+  local p=$(<$SANDBOX/socat.pid)
+  kill -0 $p 2>/dev/null && { kill $p; fail "relay left running" }
+  assert_eq "$(reg_state)" "$before" "state"
+}
+
+test_registry_failed_cert_copy_leaves_no_dirs() {
+  load_conf --no-stubs
+  stub_registry_host
+  stub_cmd cp 'for a; do last=$a; done
+case "$last" in *yuppssh-proxy.crt) exit 1 ;; esac
+exec /usr/bin/cp "$@"'
+  local before=$(reg_state)
+  local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on')
+  [[ $out == *rc1=0* && $out == *"registry cache skipped: could not write the CA"* ]] || fail "status: $out"
+  [[ ! -e $YUPPSSH_DOCKER_CERTS ]] || fail "dirs left: $(/usr/bin/find $YUPPSSH_DOCKER_CERTS)"
+  assert_eq "$(grep -c yuppssh-proxy $SANDBOX/hosts.on)" 0 "hosts"
+  assert_eq "$(reg_state)" "$before" "state"
+}
+
+test_registry_hosts_restored_byte_for_byte() {
+  load_conf --no-stubs
+  stub_registry_host
+  local f
+  for f in $'127.0.0.1 localhost' $'127.0.0.1 localhost\n' $'127.0.0.1 localhost\n10.9.9.9 mine # yuppssh-proxy\n' ''; do
+    printf '%s' $f >| $YUPPSSH_HOSTS_FILE
+    /bin/cp $YUPPSSH_HOSTS_FILE $SANDBOX/hosts.orig
+    local out=$(cache_session docker-proxy-on 'cp $YUPPSSH_HOSTS_FILE '$SANDBOX'/hosts.on' docker-proxy-off)
+    [[ $out == *rc1=0* && $out == *rc3=0* ]] || fail "status for [$f]: $out"
+    [[ $(tail -n1 $SANDBOX/hosts.on) == '127.0.0.1 registry.example.io other.example.io # yuppssh-proxy' ]] || fail "not added to [$f]"
+    /usr/bin/cmp $YUPPSSH_HOSTS_FILE $SANDBOX/hosts.orig || fail "not byte for byte after [$f]: $(/usr/bin/od -c $YUPPSSH_HOSTS_FILE | head -3)"
+  done
+}
+
+test_registry_port_in_use_on_host_drops_the_forward() {
+  load_conf --no-stubs
+  stub_registry_host
+  [[ -x /usr/bin/python3 ]] || { print -u2 "    (skipped: no python3)"; return 0 }
+  function _zc_yuppssh_registry() { fail "started the registry cache" }
+  /usr/bin/python3 -c 'import socket,time
+s = socket.socket(); s.bind(("127.0.0.1", 47311)); s.listen(); time.sleep(20)' &!
+  local l=$!
+  /bin/sleep 0.5
+  local out=$(print -l 'echo "PORT=[$_yp_reg_port]"' exit | yuppssh-proxy-shell -p 47310 box 2>&1)
+  kill $l
+  [[ $out == *"yuppssh-proxy-shell: port 47311 on box is in use; registry cache off"* ]] || fail "warning: $out"
+  [[ $out == *"PORT=[]"* ]] || fail "shell: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:47310:127.0.0.1:47310 box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+test_registry_port_free_on_host_keeps_the_forward() {
+  load_conf --no-stubs
+  stub_registry_host
+  print -l exit | yuppssh-proxy-shell -p 47310 box >/dev/null 2>&1
+  [[ $(<$SANDBOX/ssh.log) == *"-R 47310:127.0.0.1:47310"* || $(<$SANDBOX/ssh.log) == *"127.0.0.1:47311:127.0.0.1:5443 box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
 }
 
 test_registry_without_socat_skips_the_registry_part() {
@@ -2211,6 +2352,141 @@ test_registry_docker_wrapper_notes_the_cache() {
   stub_registry_host
   local out=$(print -l 'docker-proxy-on >/dev/null' 'docker ps' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
   [[ $out == *"[yuppssh-proxy] docker via the docker daemon's proxy (docker-proxy-off undoes it); registry.example.io other.example.io from the registry cache"* ]] || fail "note: $out"
+}
+
+test_registry_config_denies_writes_in_config() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local out=$(_zc_yuppssh_registry_config /d 5443 a.example.io)
+  print -r -- $out | /usr/bin/jq -e '.http.accessControl.repositories["**"].anonymousPolicy == ["read"]' >/dev/null || fail "access control: $out"
+}
+
+# Real zot: pulls and listing work, writes are refused.
+test_registry_real_zot_is_read_only() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 ]] || { print -u2 "    (skipped: no zot, curl or python3)"; return 0 }
+  load_conf --no-stubs
+  stub_registry_tools
+  local base=$SANDBOX/data/yuppssh port=$(/usr/bin/python3 -c 'import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  _zc_yuppssh_registry_ca $base a.example.io
+  _zc_yuppssh_registry_config $base/registry $port a.example.io >| $base/registry/zot.json
+  $REAL_ZOT serve $base/registry/zot.json </dev/null >/dev/null 2>&1 &!
+  local zp=$! n
+  local -a c=(/usr/bin/curl -s -o /dev/null -w '%{http_code}' --cacert $base/ca/ca.crt --resolve a.example.io:$port:127.0.0.1)
+  local u=https://a.example.io:$port/v2
+  for n in {1..50}; do [[ $($c $u/ 2>/dev/null) == 200 ]] && break; /bin/sleep 0.1; done
+  local get=$($c $u/) cat=$($c $u/_catalog) post=$($c -X POST $u/evil/blobs/uploads/)
+  local del=$($c -X DELETE $u/evil/manifests/sha256:0000000000000000000000000000000000000000000000000000000000000000)
+  local put=$($c -X PUT -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' -d '{}' $u/evil/manifests/x)
+  kill $zp
+  assert_eq "$get $cat" "200 200" "reads"
+  assert_eq "$post $del $put" "401 401 401" "writes"
+}
+
+test_registry_config_encodes_json_strings() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local d=$'/tmp/we"ird\\dir'
+  local out=$(_zc_yuppssh_registry_config $d 5443 a.example.io)
+  assert_eq "$(print -r -- $out | /usr/bin/jq -r '.storage.rootDirectory')" "$d/zot" path
+  assert_eq "$(print -r -- $out | /usr/bin/jq -r '.log.output')" "$d/zot.log" log
+  _zc_yuppssh_registry_config $'/tmp/new\nline' 5443 a.example.io >/dev/null 2>&1
+  local rc=$?
+  [[ $rc == 0 ]] || fail "newline escaped, not refused: $rc"
+  _zc_yuppssh_registry_config $'/tmp/bell\a' 5443 a.example.io >/dev/null 2>&1
+  assert_eq $? 1 "control character"
+}
+
+test_registry_host_names_are_validated() {
+  load_conf --no-stubs
+  local h
+  for h in registry.example.io a-b.example.io localhost r1 ${(l:63::a:)}.example.io; do
+    _zc_yuppssh_valid_host $h || fail "refused $h"
+  done
+  for h in a..example a..example.io -a.example a-.example .example a. a.example:443 a.example:5000 a_b.example 'a b' '' ${(l:64::a:)}.example ${(l:62::a:)}.${(l:62::a:)}.${(l:62::a:)}.${(l:62::a:)}.${(l:62::a:)}; do
+    _zc_yuppssh_valid_host $h && fail "accepted [$h]"
+  done
+  true
+}
+
+test_registry_cert_has_fixed_cn_and_names_in_sans() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local base=$SANDBOX/data/yuppssh
+  local long=${(l:60::a:)}.${(l:60::b:)}.${(l:60::c:)}.example.io
+  _zc_yuppssh_registry_ca $base $long a.example.io
+  assert_eq $? 0 "long name"
+  local text=$(/usr/bin/openssl x509 -in $base/registry/server.crt -noout -subject -ext subjectAltName)
+  [[ $text == *"CN=yuppssh-proxy registry cache"* ]] || fail "CN: $text"
+  [[ $text == *"DNS:$long, DNS:a.example.io"* ]] || fail "SANs: $text"
+}
+
+test_registry_cert_reissued_when_ca_is_regenerated() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local base=$SANDBOX/data/yuppssh
+  _zc_yuppssh_registry_ca $base a.example.io
+  local old=$(/usr/bin/cksum <$base/registry/server.crt)
+  /bin/rm -f $base/ca/ca.key $base/ca/ca.crt
+  _zc_yuppssh_registry_ca $base a.example.io
+  assert_eq "$? $REPLY" "0 1" "reissued"
+  [[ $(/usr/bin/cksum <$base/registry/server.crt) != $old ]] || fail "same cert"
+  /usr/bin/openssl verify -CAfile $base/ca/ca.crt $base/registry/server.crt >/dev/null || fail "new CA does not verify the cert"
+  _zc_yuppssh_registry_ca $base a.example.io
+  assert_eq "$REPLY" 0 "stable once consistent"
+}
+
+test_registry_private_files_get_mode_600() {
+  load_conf --no-stubs
+  stub_registry_tools
+  local base=$SANDBOX/data/yuppssh f
+  _zc_yuppssh_registry_ca $base a.example.io
+  stub_cmd docker-credential-s 'read h; echo "{\"Username\":\"u\",\"Secret\":\"s\"}"'
+  rehash
+  docker_config '{"credsStore":"s"}'
+  _zc_yuppssh_registry_creds t $base/registry a.example.io
+  for f in $base/ca/ca.key $base/registry/server.key $base/registry/credentials.json; do /bin/chmod 644 $f; done
+  _zc_yuppssh_registry_ca $base a.example.io
+  _zc_yuppssh_registry_creds t $base/registry a.example.io
+  assert_eq "$REPLY" 0 "unchanged"
+  for f in $base/ca/ca.key $base/registry/server.key $base/registry/credentials.json; do
+    assert_eq "$(/usr/bin/stat -c %a $f)" 600 "$f"
+  done
+  /bin/chmod 644 $base/registry/credentials.json
+  docker_config '{"credsStore":"other-none"}'
+  _zc_yuppssh_registry_creds t $base/registry a.example.io 2>/dev/null
+  assert_eq "$(/usr/bin/stat -c %a $base/registry/credentials.json)" 600 "rewritten"
+  [[ -z $(print $base/registry/*.new.*(N)) ]] || fail "temp files left"
+}
+
+test_registry_write_private_is_atomic_and_checked() {
+  load_conf --no-stubs
+  _zc_yuppssh_write_private $SANDBOX/x secret
+  assert_eq "$(<$SANDBOX/x) $(/usr/bin/stat -c %a $SANDBOX/x)" "secret 600"
+  _zc_yuppssh_write_private $SANDBOX/no-such-dir/x other
+  assert_eq $? 1 "missing dir"
+  assert_eq "$(<$SANDBOX/x)" secret "untouched"
+  /bin/mkdir $SANDBOX/d
+  _zc_yuppssh_write_private $SANDBOX/d other 2>/dev/null
+  [[ -z $(print $SANDBOX/x.new.*(N) $SANDBOX/d.new.*(N)) ]] || fail "temp left"
+}
+
+test_registry_foreign_pid_is_not_reused_or_killed() {
+  load_conf --no-stubs
+  stub_registry_tools
+  /bin/sleep 30 &!
+  local other=$!
+  print -r -- $other >| $SANDBOX/yuppssh-registry.pid
+  print -r -- 5443 >| $SANDBOX/yuppssh-registry.port
+  YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_registry n 2>/dev/null
+  assert_eq "$? $REPLY" "0 5443" "started its own"
+  assert_eq "$(wc -l <$SANDBOX/zot.log)" 1 "zot started"
+  local mine=$(<$SANDBOX/yuppssh-registry.pid)
+  [[ $mine != $other ]] || fail "reused the foreign pid"
+  local alive=0
+  kill -0 $other 2>/dev/null && alive=1
+  kill $other $mine 2>/dev/null
+  [[ $alive == 1 ]] || fail "killed the foreign process"
 }
 
 run_all

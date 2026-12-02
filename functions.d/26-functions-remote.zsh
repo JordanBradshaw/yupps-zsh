@@ -716,30 +716,72 @@ if tar -x@Z@f - -C "$d"; then echo "yuppssh-dir @N@ $d"; else rm -rf "$d"; exit 
     return 0
 }
 
-##? _zc_yuppssh_registry_config DIR PORT HOST... - print the config for zot on 127.0.0.1:PORT over TLS: an on-demand cache of the registries HOST..., in that order, stored in DIR/zot
+##? _zc_yuppssh_jstr STRING - $REPLY is STRING as a JSON string, quotes included; fails on other control characters
+function _zc_yuppssh_jstr() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\t'/\\t}
+    s=${s//$'\r'/\\r}
+    [[ $s == *[[:cntrl:]]* ]] && return 1
+    REPLY=\"$s\"
+}
+
+##? _zc_yuppssh_valid_host NAME - succeed for a DNS name: labels of 1-63 letters, digits and -, not starting or ending with -, 253 characters at most; no port (the registries are on 443)
+function _zc_yuppssh_valid_host() {
+    emulate -L zsh
+    local h=$1 l
+    (( $#h && $#h <= 253 )) || return 1
+    [[ $h == (.*|*.|*..*) ]] && return 1
+    for l in "${(@s:.:)h}"; do
+        [[ $l =~ '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ]] || return 1
+    done
+}
+
+##? _zc_yuppssh_write_private FILE TEXT - write TEXT to FILE (mode 600) through a temp file next to it; FILE is untouched on a failure
+function _zc_yuppssh_write_private() {
+    emulate -L zsh
+    zmodload -F zsh/files b:zf_chmod b:zf_mv b:zf_rm
+    local tmp=$1.new.$$
+    ( umask 077; print -r -- $2 >| $tmp ) && zf_chmod 600 $tmp && zf_mv -f -- $tmp $1 && return 0
+    zf_rm -f -- $tmp
+    return 1
+}
+
+##? _zc_yuppssh_registry_config DIR PORT HOST... - print the config for zot on 127.0.0.1:PORT over TLS: a read-only (anonymous pulls only) on-demand cache of the registries HOST..., in that order, stored in DIR/zot
 function _zc_yuppssh_registry_config() {
     emulate -L zsh
-    local dir=$1 port=$2 h regs=
+    local dir=$1 port=$2 h regs= root cert key log creds
     shift 2
+    _zc_yuppssh_jstr $dir/zot && root=$REPLY &&
+        _zc_yuppssh_jstr $dir/server.crt && cert=$REPLY &&
+        _zc_yuppssh_jstr $dir/server.key && key=$REPLY &&
+        _zc_yuppssh_jstr $dir/zot.log && log=$REPLY &&
+        _zc_yuppssh_jstr $dir/credentials.json && creds=$REPLY || return 1
     for h in "$@"; do
+        _zc_yuppssh_jstr https://$h || return 1
         regs+=${regs:+,}'
-        { "urls": ["https://'$h'"], "onDemand": true, "tlsVerify": true }'
+        { "urls": ['$REPLY'], "onDemand": true, "tlsVerify": true }'
     done
     # docker2s2: keep the registries' Docker-format manifests (and digests) as is.
+    # accessControl: anyone on this machine may read; nothing may write (the
+    # cache fills itself through sync, which does not go through it).
     print -r -- '{
   "distSpecVersion": "1.1.1",
-  "storage": { "rootDirectory": "'$dir/zot'" },
+  "storage": { "rootDirectory": '$root' },
   "http": {
     "address": "127.0.0.1",
     "port": "'$port'",
     "compat": ["docker2s2"],
-    "tls": { "cert": "'$dir/server.crt'", "key": "'$dir/server.key'" }
+    "tls": { "cert": '$cert', "key": '$key' },
+    "accessControl": { "repositories": { "**": { "anonymousPolicy": ["read"] } } }
   },
-  "log": { "level": "warn", "output": "'$dir/zot.log'" },
+  "log": { "level": "warn", "output": '$log' },
   "extensions": {
     "sync": {
       "enable": true,
-      "credentialsFile": "'$dir/credentials.json'",
+      "credentialsFile": '$creds',
       "registries": ['$regs'
       ]
     }
@@ -747,43 +789,53 @@ function _zc_yuppssh_registry_config() {
 }'
 }
 
-##? _zc_yuppssh_registry_ca BASE HOST... - make the local CA (BASE/ca, once) and a server cert for HOST... (BASE/registry, again when the list changes); $REPLY is 1 if the cert is new, else 0
+##? _zc_yuppssh_registry_ca BASE HOST... - make the local CA (BASE/ca, once) and a server cert for HOST... (BASE/registry), again when the list changes or the CA no longer verifies it; $REPLY is 1 if the cert is new, else 0
 function _zc_yuppssh_registry_ca() {
     emulate -L zsh
-    local base=$1 want old= ca=$1/ca reg=$1/registry tmp
+    local base=$1 ca=$1/ca reg=$1/registry t h old=
     shift
-    want=${(j: :)@}
-    if (( ! ${+commands[openssl]} )); then
-        return 1
-    fi
-    zmodload -F zsh/files b:zf_mkdir b:zf_rm
-    zf_mkdir -p -- $ca $reg || return 1
+    local want=${(j: :)@}
+    (( ${+commands[openssl]} )) || return 1
+    zmodload -F zsh/files b:zf_mkdir b:zf_rm b:zf_mv b:zf_chmod
     local um=$(umask)
     umask 077
     {
-    if [[ ! -s $ca/ca.key || ! -s $ca/ca.crt ]]; then
-        command openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=yuppssh-proxy-ca \
-            -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
-            -keyout $ca/ca.key -out $ca/ca.crt >/dev/null 2>&1 || { zf_rm -f -- $ca/ca.key $ca/ca.crt; return 1 }
-    fi
-    { old=$(<$reg/hosts) } 2>/dev/null
-    REPLY=0
-    [[ $old == $want && -s $reg/server.crt && -s $reg/server.key ]] && return 0
-    tmp=$reg/server.new
-    local -a san
-    local h
-    for h in "$@"; do san+=(DNS:$h); done
-    print -r -- "subjectAltName=${(j:,:)san}
+        zf_mkdir -p -- $ca $reg || return 1
+        zf_chmod 700 $ca $reg
+        if [[ ! -s $ca/ca.key || ! -s $ca/ca.crt ]]; then
+            t=$ca/new.$$
+            {
+                command openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj /CN=yuppssh-proxy-ca \
+                    -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+                    -keyout $t.key -out $t.crt >/dev/null 2>&1 &&
+                    zf_chmod 600 $t.key $t.crt && zf_mv -f -- $t.key $ca/ca.key && zf_mv -f -- $t.crt $ca/ca.crt
+            } || { zf_rm -f -- $t.key $t.crt $ca/ca.key $ca/ca.crt; return 1 }
+            zf_rm -f -- $ca/ca.srl
+        fi
+        zf_chmod 600 $ca/ca.key
+        { old=$(<$reg/hosts) } 2>/dev/null
+        REPLY=0
+        if [[ $old == $want && -s $reg/server.crt && -s $reg/server.key ]] &&
+            command openssl verify -CAfile $ca/ca.crt $reg/server.crt >/dev/null 2>&1; then
+            zf_chmod 600 $reg/server.key
+            return 0
+        fi
+        t=$reg/new.$$
+        local -a san
+        for h in "$@"; do san+=(DNS:$h); done
+        print -r -- "subjectAltName=${(j:,:)san}
 extendedKeyUsage=serverAuth
-basicConstraints=CA:FALSE" >| $tmp.ext
-    {
-        command openssl req -newkey rsa:2048 -nodes -subj /CN=$1 -keyout $reg/server.key -out $tmp.csr >/dev/null 2>&1 &&
-            command openssl x509 -req -in $tmp.csr -CA $ca/ca.crt -CAkey $ca/ca.key -CAcreateserial \
-                -days 3650 -extfile $tmp.ext -out $reg/server.crt >/dev/null 2>&1
-    } || { zf_rm -f -- $reg/server.key $reg/server.crt $reg/hosts $tmp.csr $tmp.ext; return 1 }
-    zf_rm -f -- $tmp.csr $tmp.ext
-    print -r -- $want >| $reg/hosts
-    REPLY=1
+basicConstraints=CA:FALSE" >| $t.ext
+        {
+            command openssl req -newkey rsa:2048 -nodes -subj '/CN=yuppssh-proxy registry cache' \
+                -keyout $t.key -out $t.csr >/dev/null 2>&1 &&
+                command openssl x509 -req -in $t.csr -CA $ca/ca.crt -CAkey $ca/ca.key -CAcreateserial \
+                    -days 3650 -extfile $t.ext -out $t.crt >/dev/null 2>&1 &&
+                zf_chmod 600 $t.key $t.crt && zf_mv -f -- $t.key $reg/server.key && zf_mv -f -- $t.crt $reg/server.crt &&
+                _zc_yuppssh_write_private $reg/hosts $want
+        } || { zf_rm -f -- $t.key $t.crt $t.csr $t.ext $reg/hosts; return 1 }
+        zf_rm -f -- $t.csr $t.ext
+        REPLY=1
     } always {
         umask $um
     }
@@ -795,11 +847,9 @@ function _zc_yuppssh_registry_creds() {
     local name=$1 dir=$2 cfg=${DOCKER_CONFIG:-$HOME/.docker}/config.json
     shift 2
     local h helper user pass out= got old= zero=00000000-0000-0000-0000-000000000000 k
-    local um=$(umask)
-    umask 077
-    {
-    zmodload -F zsh/files b:zf_mkdir b:zf_rm
+    zmodload -F zsh/files b:zf_mkdir b:zf_chmod
     zf_mkdir -p -- $dir || return 1
+    zf_chmod 700 $dir
     for h in "$@"; do
         user= pass= helper=
         if [[ -r $cfg ]] && (( ${+commands[jq]} )); then
@@ -838,12 +888,31 @@ function _zc_yuppssh_registry_creds() {
     fi
     { old=$(<$dir/credentials.json) } 2>/dev/null
     REPLY=0
-    [[ $old == $out ]] && return 0
-    print -r -- $out >| $dir/credentials.json
+    if [[ $old == $out ]]; then
+        zf_chmod 600 $dir/credentials.json
+        return 0
+    fi
+    _zc_yuppssh_write_private $dir/credentials.json $out || return 1
     REPLY=1
-    } always {
-        umask $um
-    }
+}
+
+##? _zc_yuppssh_is_zot PID CONF - succeed if PID is running `zot serve CONF`
+function _zc_yuppssh_is_zot() {
+    emulate -L zsh
+    local -a cl
+    local a
+    { while IFS= read -r -d '' a; do cl+=($a); done </proc/$1/cmdline } 2>/dev/null
+    (( $#cl >= 3 )) && [[ $cl[-2] == serve && $cl[-1] == $2 && ( $cl[1]:t == zot || $cl[2]:t == zot ) ]]
+}
+
+##? _zc_yuppssh_port_taken HOST PORT SSH_OPTS... - succeed if something listens on 127.0.0.1:PORT on HOST (bash's /dev/tcp; unknown counts as free)
+function _zc_yuppssh_port_taken() {
+    emulate -L zsh
+    local host=$1 port=$2 out
+    shift 2
+    local probe="(exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && echo yuppssh-port-taken"
+    out=$(_zc_yuppssh_aux $host "bash -c ${(qq)probe}" "$@" </dev/null 2>/dev/null)
+    [[ $out == *yuppssh-port-taken* ]]
 }
 
 ##? _zc_yuppssh_registry NAME - start zot over TLS as a cache of the registries in YUPPSSH_REGISTRIES (see _zc_yuppssh_registry_config), restarting it when its cert, credentials or config changed; $REPLY is its port. It stays up for later shells. Fails with a warning, never fatally
@@ -859,8 +928,8 @@ function _zc_yuppssh_registry() {
         return 1
     fi
     for h in $hosts; do
-        if [[ ! $h =~ '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' ]]; then
-            print -u2 "$name: YUPPSSH_REGISTRIES: $h is not a host name; registry cache off"
+        if ! _zc_yuppssh_valid_host $h; then
+            print -u2 "$name: YUPPSSH_REGISTRIES: $h is not a host name (no ports: registries must be on 443); registry cache off"
             return 1
         fi
     done
@@ -881,10 +950,15 @@ function _zc_yuppssh_registry() {
     _zc_yuppssh_registry_creds $name $dir $hosts || return 1
     creds_new=$REPLY
     local conf old=
-    conf=$(_zc_yuppssh_registry_config $dir $port $hosts)
+    conf=$(_zc_yuppssh_registry_config $dir $port $hosts) || {
+        print -u2 "$name: could not make the registry cache's config; registry cache off"
+        return 1
+    }
     { old=$(<$dir/zot.json) } 2>/dev/null
     zmodload -F zsh/files b:zf_mkdir b:zf_rm
-    if pid=$(_zc_yuppssh_pid $pidfile); then
+    # A pid in the file that is not our zot (the pid was reused) is neither
+    # reused nor killed.
+    if pid=$(_zc_yuppssh_pid $pidfile) && _zc_yuppssh_is_zot $pid $dir/zot.json; then
         if [[ $cert_new == 0 && $creds_new == 0 && $old == $conf ]]; then
             REPLY=$port
             return 0
@@ -896,8 +970,8 @@ function _zc_yuppssh_registry() {
             kill -0 $pid 2>/dev/null || break
             zselect -t 10
         done
-        zf_rm -f -- $pidfile $portfile
     fi
+    zf_rm -f -- $pidfile $portfile
     zf_mkdir -p -- $dir/zot || return 1
     print -r -- $conf >| $dir/zot.json || return 1
     command zot serve $dir/zot.json </dev/null >/dev/null 2>&1 &!
@@ -973,6 +1047,8 @@ function yuppssh-proxy-shell() {
     if [[ -n ${YUPPSSH_REGISTRIES//[[:space:]]/} ]]; then
         if (( port > 65534 )); then
             print -u2 "$0: PORT+1 is not a port; registry cache off (use a lower -p)"
+        elif _zc_yuppssh_port_taken $host $(( port + 1 )) ${opts[-i]:+-i} ${opts[-i]} "$@"; then
+            print -u2 "$0: port $(( port + 1 )) on $host is in use; registry cache off (try another -p)"
         elif _zc_yuppssh_registry $0; then
             reg_port=$REPLY regs=${(j: :)${=YUPPSSH_REGISTRIES}}
             regpem=$(<${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/ca/ca.crt)

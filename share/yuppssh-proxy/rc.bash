@@ -51,10 +51,8 @@ _yp_absent='yuppssh-proxy: absent'
 _yp_hosts=${YUPPSSH_HOSTS_FILE:-/etc/hosts}
 _yp_certs=${YUPPSSH_DOCKER_CERTS:-/etc/docker/certs.d}
 _yp_regpid=${YUPPSSH_REGISTRY_PIDFILE:-/run/yuppssh-proxy-registry.pid}
+_yp_owner=${YUPPSSH_OWNER_FILE:-/run/yuppssh-proxy.state}
 _yp_docker_on=0
-_yp_reg_on=0
-_yp_reg_kept=
-_yp_reg_madedir=0
 if command -v docker >/dev/null 2>&1; then
     # _yp_json_put SRC: replace daemon.json with SRC (mode and owner kept from
     # SRC with -p), through a temp file so a failed copy never leaves half a file.
@@ -77,145 +75,195 @@ if command -v docker >/dev/null 2>&1; then
     }
     # The private registry cache: dockerd trusts the CA for each name, /etc/hosts
     # sends the names to 127.0.0.1, and socat takes port 443 there to the
-    # cache's forwarded port. _yp_reg_clean undoes it, also what a dropped
-    # session left (marked "yuppssh-proxy"). 1: something could not be undone.
-    _yp_reg_clean() {
-        local f d pid rc=0 tmp
-        if [ -e "$_yp_hosts" ] && grep -q '# yuppssh-proxy$' "$_yp_hosts"; then
-            tmp=$_yp_hosts.yuppssh-new
-            if sudo cp -p "$_yp_hosts" "$tmp" &&
-                sed '/# yuppssh-proxy$/d' "$_yp_hosts" | sudo tee "$tmp" >/dev/null &&
-                sudo mv "$tmp" "$_yp_hosts"; then :; else
-                sudo rm -f "$tmp"
-                echo "could not take the yuppssh-proxy lines out of $_yp_hosts" >&2
-                rc=1
-            fi
+    # cache's forwarded port. Everything this host has is in one record file,
+    # $_yp_owner: its first line names the session that set docker up (bash
+    # pid, that pid's start time, the session dir), the others record each
+    # change BEFORE it is made. Undoing reads them, so it is also safe for a
+    # setup that stopped half way and for one a dropped session left. Only the
+    # owner undoes; another live session's setup is never touched.
+    _yp_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+    _yp_rec() { printf '%s\n' "$1" | sudo tee -a "$_yp_owner" >/dev/null; }
+    # _yp_owner_read: the record's owner into _o_pid, _o_start, _o_dir (1: no record file).
+    _yp_owner_read() {
+        local line
+        sudo test -e "$_yp_owner" || return 1
+        line=$(sudo head -n1 "$_yp_owner" 2>/dev/null)
+        _o_pid= _o_start= _o_dir=
+        read -r _ _o_pid _o_start _o_dir <<EOT
+$line
+EOT
+        return 0
+    }
+    _yp_owner_alive() {
+        case $_o_pid in '' | *[!0-9]*) return 1 ;; esac
+        [ -n "$_o_start" ] && [ "$(_yp_start "$_o_pid")" = "$_o_start" ] && [ -d "$_o_dir" ]
+    }
+    _yp_owner_is_me() { [ "$_o_pid" = "$$" ] && [ "$_o_dir" = "$_yp_dir" ]; }
+    # _yp_relay_is PID PORT: PID is our socat relay for PORT (the whole command line).
+    _yp_relay_is() {
+        local cl
+        [ -n "$1" ] || return 1
+        cl=$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null) || return 1
+        case $cl in *"socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:$2 ") return 0 ;; esac
+        return 1
+    }
+    # _yp_args KIND: the records of KIND, one argument per line.
+    _yp_args() { sudo sed -n "s/^$1 //p" "$_yp_owner" 2>/dev/null; }
+    # _yp_undo [reg]: undo what the records list: only the registry parts with
+    # reg (the record stays), else everything and the record too. 1: something
+    # stayed; run it again.
+    _yp_undo() {
+        local f pid port line rc=0 last tmp size
+        _yp_undid_dropin=0
+        if [ "$1" != reg ] && [ -n "$(_yp_args dropin)" ]; then
+            _yp_undid_dropin=1
+            sudo rm -f "$_yp_dropin" || rc=1
         fi
-        if [ -e "$_yp_regpid" ]; then
+        port=$(_yp_args relay | tail -n1)
+        if [ -n "$port" ] && [ -e "$_yp_regpid" ]; then
             pid=$(sudo cat "$_yp_regpid" 2>/dev/null)
-            case $pid in
-                '' | *[!0-9]*) ;;
-                *) [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = socat ] && sudo kill "$pid" 2>/dev/null ;;
-            esac
+            _yp_relay_is "$pid" "$port" && sudo kill "$pid" 2>/dev/null
             sudo rm -f "$_yp_regpid" || rc=1
         fi
-        for f in "$_yp_certs"/*/yuppssh-proxy.crt; do
-            [ -e "$f" ] || continue
-            d=${f%/*}
-            sudo rm -f "$f" || { rc=1; continue; }
-            case " $_yp_reg_kept " in *" $d "*) ;; *) sudo rmdir "$d" 2>/dev/null ;; esac
+        line=$(_yp_args hostsline | tail -n1)
+        if [ -n "$line" ] && [ -e "$_yp_hosts" ] && grep -qxF -- "$line" "$_yp_hosts"; then
+            last=0
+            [ "$(tail -n1 "$_yp_hosts")" = "$line" ] && last=1
+            tmp=$_yp_hosts.yuppssh-new
+            grep -vxF -- "$line" "$_yp_hosts" >"$_yp_dir/hosts.new"
+            if [ $? -le 1 ] &&
+                { [ "$last" = 0 ] || [ -z "$(_yp_args hostsnl)" ] || {
+                    size=$(wc -c <"$_yp_dir/hosts.new") && [ "$size" -gt 0 ] &&
+                        head -c "$((size - 1))" "$_yp_dir/hosts.new" >"$_yp_dir/hosts.new2" &&
+                        mv "$_yp_dir/hosts.new2" "$_yp_dir/hosts.new"; }; } &&
+                sudo cp -p "$_yp_hosts" "$tmp" && sudo tee "$tmp" <"$_yp_dir/hosts.new" >/dev/null &&
+                sudo mv "$tmp" "$_yp_hosts"; then :; else
+                sudo rm -f "$tmp"
+                echo "could not take the yuppssh-proxy line out of $_yp_hosts" >&2
+                rc=1
+            fi
+            rm -f "$_yp_dir/hosts.new" "$_yp_dir/hosts.new2"
+        fi
+        for f in $(_yp_args certfile); do sudo rm -f "$f" || rc=1; done
+        for f in $(_yp_args certdir) $(_yp_args certsroot); do
+            [ -d "$f" ] && { sudo rmdir "$f" 2>/dev/null || :; }
         done
-        if [ "$_yp_reg_madedir" = 1 ] && sudo rmdir "$_yp_certs" 2>/dev/null; then _yp_reg_madedir=0; fi
+        [ "$1" = reg ] || { [ "$rc" = 0 ] && sudo rm -f "$_yp_owner" || rc=1; }
         return $rc
     }
-    # _yp_reg_up: set the registry cache up; on a failure undo what was done
-    # and say why (1). 2: it is not wanted here.
+    # _yp_reg_skip WHY: say why there is no registry cache, undo what was done for it.
+    _yp_reg_skip() {
+        printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$1"
+        _yp_undo reg
+        return 1
+    }
+    # _yp_reg_up: set the registry cache up. 1: not set up (said why, nothing
+    # left); 2: not wanted here.
     _yp_reg_up() {
-        local h tmp why
+        local h d line tmp nl=0 pid
         [ -n "$_yp_registries" ] && [ -n "$_yp_reg_port" ] || return 2
-        if ! command -v socat >/dev/null 2>&1; then
-            printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: needs socat on this host\n'
-            return 1
-        fi
-        [ -r "$_yp_dir/registry-ca.crt" ] || { printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: no CA in the session\n'; return 1; }
-        _yp_reg_kept=
-        why="could not set up $_yp_certs"
+        command -v socat >/dev/null 2>&1 || { _yp_reg_skip "needs socat on this host"; return 1; }
+        [ -r "$_yp_dir/registry-ca.crt" ] || { _yp_reg_skip "no CA in the session"; return 1; }
         if [ ! -d "$_yp_certs" ]; then
-            sudo mkdir -p "$_yp_certs" && _yp_reg_madedir=1 || { printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$why"; return 1; }
+            { _yp_rec "certsroot $_yp_certs" && sudo mkdir "$_yp_certs"; } || { _yp_reg_skip "could not create $_yp_certs"; return 1; }
         fi
         for h in $_yp_registries; do
-            [ -d "$_yp_certs/$h" ] && _yp_reg_kept="$_yp_reg_kept $_yp_certs/$h"
-            { sudo mkdir -p "$_yp_certs/$h" && sudo cp "$_yp_dir/registry-ca.crt" "$_yp_certs/$h/yuppssh-proxy.crt"; } || {
-                _yp_reg_clean
-                printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$why"
-                return 1
-            }
-        done
-        tmp=$_yp_hosts.yuppssh-new
-        why="could not add the names to $_yp_hosts"
-        if sudo cp -p "$_yp_hosts" "$tmp" &&
-            { [ -z "$(tail -c1 "$_yp_hosts")" ] || echo | sudo tee -a "$tmp" >/dev/null; } &&
-            printf '127.0.0.1 %s # yuppssh-proxy\n' "$_yp_registries" | sudo tee -a "$tmp" >/dev/null &&
-            sudo mv "$tmp" "$_yp_hosts"; then
-            why=
-        else
-            sudo rm -f "$tmp"
-        fi
-        if [ -z "$why" ]; then
-            sudo sh -c 'socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:"$1" </dev/null >/dev/null 2>&1 &
-echo $! >"$2"' sh "$_yp_reg_port" "$_yp_regpid"
-            sleep 1
-            if [ "$(cat "/proc/$(sudo cat "$_yp_regpid" 2>/dev/null)/comm" 2>/dev/null)" != socat ]; then
-                why="socat could not listen on 127.0.0.1:443 (in use?)"
+            d=$_yp_certs/$h
+            if [ ! -d "$d" ]; then
+                { _yp_rec "certdir $d" && sudo mkdir "$d"; } || { _yp_reg_skip "could not create $d"; return 1; }
             fi
-        fi
-        if [ -n "$why" ]; then
-            _yp_reg_clean
-            printf '\033[1;33m[yuppssh-proxy]\033[0m registry cache skipped: %s\n' "$why"
+            { _yp_rec "certfile $d/yuppssh-proxy.crt" && sudo cp "$_yp_dir/registry-ca.crt" "$d/yuppssh-proxy.crt"; } ||
+                { _yp_reg_skip "could not write the CA to $d"; return 1; }
+        done
+        line="127.0.0.1 $_yp_registries # yuppssh-proxy"
+        [ -s "$_yp_hosts" ] && [ -n "$(tail -c1 "$_yp_hosts")" ] && nl=1
+        tmp=$_yp_hosts.yuppssh-new
+        if ! { _yp_rec "hostsline $line" && { [ "$nl" = 0 ] || _yp_rec "hostsnl 1"; } &&
+            sudo cp -p "$_yp_hosts" "$tmp" && { [ "$nl" = 0 ] || printf '\n' | sudo tee -a "$tmp" >/dev/null; } &&
+            printf '%s\n' "$line" | sudo tee -a "$tmp" >/dev/null && sudo mv "$tmp" "$_yp_hosts"; }; then
+            sudo rm -f "$tmp"
+            _yp_reg_skip "could not add the names to $_yp_hosts"
             return 1
         fi
+        # The relay's pid is written by the root shell that starts it; if that
+        # fails the relay is killed there.
+        _yp_rec "relay $_yp_reg_port" || { _yp_reg_skip "could not record the relay"; return 1; }
+        sudo sh -c 'socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:"$1" </dev/null >/dev/null 2>&1 &
+p=$!
+echo "$p" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_regpid"
+        sleep 1
+        pid=$(sudo cat "$_yp_regpid" 2>/dev/null)
+        _yp_relay_is "$pid" "$_yp_reg_port" || { _yp_reg_skip "socat could not listen on 127.0.0.1:443 (in use?)"; return 1; }
         return 0
     }
     docker-proxy-on() {
         local stale=0 regs=0 noproxy=localhost,127.0.0.1
-        # A backup here is from a session that ended without undoing it: put
-        # its daemon.json back and drop its drop-in (its tunnel is gone).
+        _yp_undid_dropin=0
+        if _yp_owner_read; then
+            if _yp_owner_alive && ! _yp_owner_is_me; then
+                echo "docker-proxy-on: another yuppssh-proxy session ($_o_dir, pid $_o_pid) has the docker daemon set up; run docker-proxy-off there first" >&2
+                return 1
+            fi
+            # Ours from before, or a session that ended without undoing it.
+            _yp_undo || { echo "docker-proxy-on: left as it was" >&2; return 1; }
+            [ "$_yp_undid_dropin" = 1 ] && stale=1
+        fi
+        # An older version's backup here is from a session that ended without
+        # undoing it: put its daemon.json back and drop its drop-in.
         if [ -e "$_yp_backup" ]; then
             _yp_json_restore || { echo "docker-proxy-on: left as it was" >&2; return 1; }
             sudo rm -f "$_yp_dropin"
             stale=1
         fi
-        _yp_reg_clean || { echo "docker-proxy-on: left as it was" >&2; return 1; }
-        # On a failure after that, restart docker off the dropped session's config.
-        _yp_on_failed() {
-            echo "docker-proxy-on: $1" >&2
-            [ "$stale" = 1 ] && sudo systemctl daemon-reload && sudo systemctl restart docker
+        printf 'owner %s %s %s\n' "$$" "$(_yp_start "$$")" "$_yp_dir" |
+            sudo sh -c 'set -C; cat >"$1"' sh "$_yp_owner" 2>/dev/null || {
+            echo "docker-proxy-on: another session has just set docker up; left as it was" >&2
             return 1
         }
+        # From here a failure, or the shell's exit, undoes what the record lists.
+        _yp_docker_on=1
         if _yp_reg_up; then
             regs=1 noproxy=$noproxy,${_yp_registries// /,}
-            _yp_reg_on=1
         fi
-        if ! { sudo mkdir -p "${_yp_dropin%/*}" &&
+        if ! { _yp_rec "dropin 1" && sudo mkdir -p "${_yp_dropin%/*}" &&
             printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s" "NO_PROXY=%s"\n' \
                 "$_yp_url" "$_yp_url" "$noproxy" | sudo tee "$_yp_dropin" >/dev/null &&
             sudo systemctl daemon-reload && sudo systemctl restart docker; }; then
             # Back to how it was; if even that fails, exit tries again.
-            _yp_docker_on=1
-            sudo rm -f "$_yp_dropin" || return 1
-            _yp_reg_clean && _yp_reg_on=0
-            _yp_json_restore
-            [ "$?" = 2 ] && return 1
+            _yp_undo || { echo "docker-proxy-on: docker did not restart with the proxy, and its files could not be put back" >&2; return 1; }
+            _yp_docker_on=0
             sudo systemctl daemon-reload && sudo systemctl restart docker || {
                 echo "docker-proxy-on: docker did not restart, also with its config back as it was" >&2
                 return 1
             }
-            _yp_docker_on=0
             echo "docker-proxy-on: docker did not restart with the proxy; its config is back as it was" >&2
             return 1
         fi
-        _yp_docker_on=1
         printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
         [ "$regs" = 1 ] && printf '  registry cache: %s pull from the cache on @ORIGIN@ (names point at 127.0.0.1 until docker-proxy-off)\n' "$_yp_registries"
         printf '  private registry login (this session only): %s\n' \
             "printf '%s' \"\$TOKEN\" | docker login <registry>.azurecr.io -u <token-name> --password-stdin"
     }
     docker-proxy-off() {
-        if [ ! -e "$_yp_dropin" ] && [ ! -e "$_yp_backup" ] && [ "$_yp_reg_on" != 1 ]; then
+        local owned=0
+        if _yp_owner_read; then
+            owned=1
+            if _yp_owner_alive && ! _yp_owner_is_me; then
+                echo "docker-proxy-off: another yuppssh-proxy session ($_o_dir, pid $_o_pid) set docker up; left as it is" >&2
+                return 1
+            fi
+        elif [ ! -e "$_yp_dropin" ] && [ ! -e "$_yp_backup" ]; then
             echo "docker-proxy-off: the docker daemon has no yuppssh proxy" >&2
             return 1
         fi
-        # Nothing restarts until both are undone: docker would come up with
-        # half of it, or not at all. On a failure exit tries again.
-        if ! sudo rm -f "$_yp_dropin"; then
+        # Nothing restarts until everything is undone: docker would come up
+        # with half of it, or not at all. On a failure exit tries again.
+        if [ "$owned" = 1 ]; then
+            _yp_undo || { echo "docker-proxy-off: could not undo everything; docker left running as it is" >&2; return 1; }
+        elif ! sudo rm -f "$_yp_dropin"; then
             echo "docker-proxy-off: could not remove $_yp_dropin" >&2
             return 1
         fi
-        if ! _yp_reg_clean; then
-            echo "docker-proxy-off: could not remove the registry cache's files; docker left running as it is" >&2
-            return 1
-        fi
-        _yp_reg_on=0
         _yp_json_restore
         if [ "$?" = 2 ]; then
             echo "docker-proxy-off: could not put back $_yp_json; docker left running as it is" >&2
