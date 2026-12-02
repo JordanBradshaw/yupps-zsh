@@ -8,6 +8,7 @@ url=http://127.0.0.1:@PORT@
 dropin=${YUPPSSH_DOCKER_DROPIN:-/etc/systemd/system/docker.service.d/yuppssh-proxy.conf}
 hosts=${YUPPSSH_HOSTS_FILE:-/etc/hosts}
 registries="@REGISTRIES@"
+gitmirrors="@GITMIRRORS@"
 case $tool in
     apt | apt-get)
         note="its proxy options ($url)"
@@ -29,6 +30,7 @@ case $tool in
         if [ -n "${https_proxy:-}" ]; then
             note="https_proxy=$https_proxy"
             [ "$tool" = git ] && [ -n "${GIT_SSH_COMMAND:-}" ] && note="$note and GIT_SSH_COMMAND"
+            [ "$tool" = git ] && [ -n "$gitmirrors" ] && [ -n "${GIT_CONFIG_COUNT:-}" ] && note="$note; fetches via the git cache on @ORIGIN@"
         else
             note="nothing: no proxy variables here (sudo drops them; use sudo -E)"
         fi ;;

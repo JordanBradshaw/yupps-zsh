@@ -14,6 +14,32 @@ export YUPPSSH_PROXY=$_yp_url
 _yp_registries="@REGISTRIES@"
 _yp_reg_port=@REGPORT@
 
+# The git cache on @ORIGIN@: KEY=PREFIX pairs (the cached URL prefixes, with
+# the cache's name for each host) and its port here, forwarded; both empty
+# without one. Session-only git config (after any the .bashrc set): fetches of
+# a PREFIX URL go to the cache, pushes (pushInsteadOf) to the real remote. The
+# remote URLs git stores stay the originals, so relative submodule URLs go
+# through the cache too. sudo drops these variables.
+_yp_git_mirrors="@GITMIRRORS@"
+_yp_git_port=@GITPORT@
+_yp_git_prefixes=
+# A shell that loaded an older yuppssh-proxy-shell leaves the placeholders.
+case $_yp_git_port in *@*) _yp_git_port= _yp_git_mirrors= ;; esac
+if [ -n "$_yp_git_mirrors" ] && [ -n "$_yp_git_port" ]; then
+    _yp_n=${GIT_CONFIG_COUNT:-0}
+    case $_yp_n in '' | *[!0-9]*) _yp_n=0 ;; esac
+    for _yp_m in $_yp_git_mirrors; do
+        _yp_k=${_yp_m%%=*} _yp_p=${_yp_m#*=}
+        export "GIT_CONFIG_KEY_$_yp_n=url.http://127.0.0.1:$_yp_git_port/$_yp_k/.insteadOf" "GIT_CONFIG_VALUE_$_yp_n=$_yp_p"
+        _yp_n=$((_yp_n + 1))
+        export "GIT_CONFIG_KEY_$_yp_n=url.$_yp_p.pushInsteadOf" "GIT_CONFIG_VALUE_$_yp_n=$_yp_p"
+        _yp_n=$((_yp_n + 1))
+        _yp_git_prefixes="$_yp_git_prefixes${_yp_git_prefixes:+ }$_yp_p"
+    done
+    export GIT_CONFIG_COUNT=$_yp_n
+    unset _yp_n _yp_m _yp_k _yp_p
+fi
+
 # git over ssh: OpenBSD nc speaks SOCKS5 (-X 5); socat SOCKS4A.
 if command -v nc >/dev/null 2>&1 && nc -h 2>&1 | grep -q -- '-X proto'; then
     export GIT_SSH_COMMAND="ssh -o ProxyCommand=\"nc -X 5 -x 127.0.0.1:$_yp_port %h %p\""
@@ -391,6 +417,8 @@ yuppssh-proxy() {
             printf '  registry cache: %s via zot on @ORIGIN@ (127.0.0.1:%s; docker-proxy-on sets it up)\n' "$_yp_registries" "$_yp_reg_port"
         printf '  docker logins: this session only (kept in its temp dir, gone on exit)\n'
     fi
+    [ -n "$_yp_git_prefixes" ] &&
+        printf '  git cache: %s fetch via the cache on @ORIGIN@ (127.0.0.1:%s; pushes go to the real remote; not under sudo)\n' "$_yp_git_prefixes" "$_yp_git_port"
     _yp_clock
     printf '  commands here: yuppssh-time (set the clock from @ORIGIN@)%s, yuppssh-proxy (this again)\n' \
         "${_yp_has_docker:+, docker-proxy-on/off}"

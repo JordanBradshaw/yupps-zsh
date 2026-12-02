@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """zc-git-cache [--port N] [--root DIR] [--log FILE] [PREFIX...]
 zc-git-cache --map URL [PREFIX...]
+zc-git-cache --keys [PREFIX...]
 
 Read-only git smart-HTTP cache for yuppssh-proxy-shell. Serves bare mirrors
 kept under ROOT/KEY/PATH.git through `git http-backend` (protocol v0 and v2),
@@ -15,6 +16,7 @@ http://127.0.0.1:PORT/KEY/PATH[.git] maps to the first prefix of that host
 + PATH (+ .git when the prefix ends in : or / and PATH lacks it).
 
 --map URL prints key=, path= and upstream= for an original URL.
+--keys prints "KEY PREFIX" for each prefix (exit 1 if one has no host).
 --port 0 picks a free port; the server prints "listening 127.0.0.1:PORT".
 
 Environment: YUPPSSH_GIT_PORT (default 5052), YUPPSSH_GIT_CLONE_TIMEOUT (600),
@@ -487,6 +489,7 @@ def main():
     ap.add_argument("--root", default=os.path.join(data, "yuppssh", "git"))
     ap.add_argument("--log", default=os.path.join(data, "yuppssh", "git-cache.log"))
     ap.add_argument("--map")
+    ap.add_argument("--keys", action="store_true")
     ap.add_argument("-h", "--help", action="store_true")
     ap.add_argument("prefixes", nargs="*")
     args = ap.parse_args()
@@ -495,6 +498,14 @@ def main():
         return 0
     prefixes = args.prefixes or os.environ.get("YUPPSSH_GIT_MIRRORS", "").split()
     mirrors = parse_mirrors(prefixes)
+    if args.keys:
+        for p in prefixes:
+            key = prefix_key(p)
+            if not key:
+                print("zc-git-cache: no host in prefix %r" % p, file=sys.stderr)
+                return 1
+            print(key, p)
+        return 0
     if args.map is not None:
         r = map_url(mirrors, args.map)
         if not r:

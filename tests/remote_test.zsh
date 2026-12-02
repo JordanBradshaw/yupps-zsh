@@ -2723,4 +2723,206 @@ test_registry_foreign_pid_is_not_reused_or_killed() {
   [[ $alive == 1 ]] || fail "killed the foreign process"
 }
 
+# Git cache. The laptop side runs the real python3, git and bin/zc-git-cache;
+# HOST is the stub ssh's local sh. XDG_RUNTIME_DIR is the sandbox.
+stub_git_cache_tools() {
+  stub_proxy_shell
+  local t
+  for t in python3 git; do /bin/ln -sf $(path=(/usr/bin /bin); whence -p $t) $STUB_BIN/$t; done
+  export XDG_DATA_HOME=$SANDBOX/data GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+  unset YUPPSSH_GIT_PORT YUPPSSH_GIT_MIRRORS GIT_SSH_COMMAND
+}
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])' }
+kill_gitcache() {
+  local p
+  { p=$(<$SANDBOX/yuppssh-git-cache.pid) } 2>/dev/null && kill $p 2>/dev/null
+}
+
+test_gitcache_unset_and_bad_config() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local err
+  _zc_yuppssh_gitcache n; assert_eq $? 1 unset
+  err=$(YUPPSSH_GIT_MIRRORS='git@git.example.com:' YUPPSSH_GIT_PORT=x _zc_yuppssh_gitcache n 2>&1)
+  [[ $err == *"n: YUPPSSH_GIT_PORT=x is not a port; git cache off"* ]] || fail "port: $err"
+  err=$(YUPPSSH_GIT_MIRRORS='https://git.example.com/;x' _zc_yuppssh_gitcache n 2>&1)
+  [[ $err == *"n: YUPPSSH_GIT_MIRRORS: unsupported characters in a prefix; git cache off"* ]] || fail "chars: $err"
+  err=$(YUPPSSH_GIT_MIRRORS='nohost' _zc_yuppssh_gitcache n 2>&1)
+  [[ $err == *"n: YUPPSSH_GIT_MIRRORS: a prefix has no host"*"git cache off"* ]] || fail "host: $err"
+  /bin/rm -f $STUB_BIN/python3
+  err=$(YUPPSSH_GIT_MIRRORS='git@git.example.com:' _zc_yuppssh_gitcache n 2>&1)
+  [[ $err == *"n: python3 and git (with git http-backend) are needed here; git cache off"* ]] || fail "python3: $err"
+}
+
+test_gitcache_lifecycle() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port) pid1 pid2 st=$SANDBOX/yuppssh-git-cache
+  export YUPPSSH_GIT_PORT=$port
+  YUPPSSH_GIT_MIRRORS='git@git.example.com: https://git.example.com/ file:///srv/up/' _zc_yuppssh_gitcache n || fail "start"
+  assert_eq $REPLY $port port
+  assert_eq "${(j: :)reply}" 'git.example.com=git@git.example.com: git.example.com=https://git.example.com/ local=file:///srv/up/' keys
+  pid1=$(<$st.pid)
+  assert_eq $(<$st.port) $port portfile
+  [[ -d $XDG_DATA_HOME/yuppssh/git ]] || fail "no cache root"
+  YUPPSSH_GIT_MIRRORS='git@git.example.com: https://git.example.com/ file:///srv/up/' _zc_yuppssh_gitcache n || fail "reuse"
+  assert_eq $(<$st.pid) $pid1 "same process reused"
+  YUPPSSH_GIT_MIRRORS='git@git.example.com:' _zc_yuppssh_gitcache n || fail "restart"
+  pid2=$(<$st.pid)
+  [[ $pid2 != $pid1 ]] || fail "not restarted for new prefixes"
+  kill -0 $pid1 2>/dev/null && fail "old cache still running"
+  kill_gitcache
+}
+
+test_gitcache_foreign_pid_not_killed() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  /bin/ln -sf /usr/bin/sleep $STUB_BIN/sleep
+  command sleep 30 &!
+  local other=$!
+  print -r -- $other >| $SANDBOX/yuppssh-git-cache.pid
+  print -r -- 1 >| $SANDBOX/yuppssh-git-cache.start
+  export YUPPSSH_GIT_PORT=$(free_port)
+  YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n || { kill $other; fail "start" }
+  local alive=0
+  kill -0 $other 2>/dev/null && alive=1
+  kill $other 2>/dev/null; kill_gitcache
+  [[ $alive == 1 ]] || fail "killed the foreign process"
+}
+
+test_gitcache_failure_to_listen_warns() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port)
+  python3 -c 'import socket,time
+s = socket.socket(); s.bind(("127.0.0.1", '$port')); s.listen(); time.sleep(20)' &!
+  local l=$!
+  /bin/sleep 0.5
+  local err=$(YUPPSSH_GIT_PORT=$port YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n 2>&1)
+  kill $l
+  [[ $err == *"n: the git cache failed to listen on 127.0.0.1:$port"*"git cache off"* ]] || fail "warning: $err"
+  [[ ! -e $SANDBOX/yuppssh-git-cache.pid ]] || fail "pidfile left"
+}
+
+stub_git_proxy_shell() {
+  stub_git_cache_tools
+  function _zc_yuppssh_gitcache() { REPLY=5052; reply=(git.example.com=git@git.example.com: git.example.com=https://git.example.com/) }
+}
+
+test_gitcache_proxy_shell_forwards_and_sets_git_config() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  mkdir -p $SANDBOX/remote
+  print -r -- 'export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=bashrc' >| $SANDBOX/remote/.bashrc
+  export YUPPSSH_GIT_MIRRORS='git@git.example.com: https://git.example.com/'
+  local out=$(print -l 'git --version' 'env | grep "^GIT_CONFIG_"' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  local -a cfg=(${(M)${(f)out}:#GIT_CONFIG_*})
+  cfg=(${(o)cfg:#GIT_CONFIG_NOSYSTEM=*})
+  assert_eq "${(j:|:)cfg}" 'GIT_CONFIG_COUNT=5|GIT_CONFIG_KEY_0=user.name|GIT_CONFIG_KEY_1=url.http://127.0.0.1:4002/git.example.com/.insteadOf|GIT_CONFIG_KEY_2=url.git@git.example.com:.pushInsteadOf|GIT_CONFIG_KEY_3=url.http://127.0.0.1:4002/git.example.com/.insteadOf|GIT_CONFIG_KEY_4=url.https://git.example.com/.pushInsteadOf|GIT_CONFIG_VALUE_0=bashrc|GIT_CONFIG_VALUE_1=git@git.example.com:|GIT_CONFIG_VALUE_2=git@git.example.com:|GIT_CONFIG_VALUE_3=https://git.example.com/|GIT_CONFIG_VALUE_4=https://git.example.com/' "git config after the bashrc's"
+  [[ $out == *"git cache: git@git.example.com: https://git.example.com/ fetch via the cache on "*"(127.0.0.1:4002; pushes go to the real remote; not under sudo)"* ]] || fail "banner: $out"
+  [[ $out == *"[yuppssh-proxy] git via https_proxy=http://127.0.0.1:4000; fetches via the git cache on "* ]] || fail "wrapper note: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 -R 127.0.0.1:4002:127.0.0.1:5052 box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+test_gitcache_proxy_shell_unset_changes_nothing() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  function _zc_yuppssh_gitcache() { fail "started the git cache" }
+  local out=$(print -l 'git --version' 'echo "N=[${GIT_CONFIG_COUNT-unset}] P=[$_yp_git_port]"' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"N=[unset] P=[]"* && $out != *"git cache"* && $out != *"git cache on"* ]] || fail "output: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:4000:127.0.0.1:4000 box" ]] || fail "ssh: $(<$SANDBOX/ssh.log)"
+}
+
+test_gitcache_proxy_shell_failure_still_opens_shell() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  function _zc_yuppssh_gitcache() { return 1 }
+  export YUPPSSH_GIT_MIRRORS='git@git.example.com:'
+  local out=$(print -l 'echo "N=[${GIT_CONFIG_COUNT-unset}]"' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"N=[unset]"* ]] || fail "shell: $out"
+  [[ $(<$SANDBOX/ssh.log) != *4002* ]] || fail "forwarded anyway"
+}
+
+test_gitcache_port_too_high_warns() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  function _zc_yuppssh_gitcache() { fail "started the git cache" }
+  export YUPPSSH_GIT_MIRRORS='git@git.example.com:'
+  local out=$(print -l exit | yuppssh-proxy-shell -p 65534 box 2>&1)
+  [[ $out == *"yuppssh-proxy-shell: PORT+2 is not a port; git cache off"* ]] || fail "warning: $out"
+}
+
+test_gitcache_port_in_use_on_host_drops_only_that_forward() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  stub_cmd zot true
+  local t
+  for t in tr cut; do /bin/ln -sf /usr/bin/$t $STUB_BIN/$t; done
+  function _zc_yuppssh_registry() { REPLY=5443 }
+  /bin/mkdir -p $SANDBOX/data/yuppssh/ca; print -r -- PEM >| $SANDBOX/data/yuppssh/ca/ca.crt
+  export YUPPSSH_GIT_MIRRORS='git@git.example.com:' YUPPSSH_REGISTRIES=registry.example.io
+  local p=$(free_port); while (( p > 65000 )); do p=$(free_port); done
+  /usr/bin/python3 -c 'import socket,time
+s = socket.socket(); s.bind(("127.0.0.1", '$(( p + 2 ))')); s.listen(); time.sleep(20)' &!
+  local l=$!
+  /bin/sleep 0.5
+  function _zc_yuppssh_gitcache() { fail "started the git cache" }
+  local out=$(print -l exit | yuppssh-proxy-shell -p $p box 2>&1)
+  kill $l
+  [[ $out == *"yuppssh-proxy-shell: port $(( p + 2 )) on box is in use; git cache off"* ]] || fail "warning: $out"
+  [[ $(<$SANDBOX/ssh.log) == *"-R 127.0.0.1:$(( p + 1 )):127.0.0.1:5443 box" ]] || fail "registry forward lost: $(<$SANDBOX/ssh.log)"
+}
+
+test_gitcache_one_probe_for_both_ports() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  stub_cmd zot true
+  function _zc_yuppssh_registry() { REPLY=5443 }
+  /bin/mkdir -p $SANDBOX/data/yuppssh/ca; print -r -- PEM >| $SANDBOX/data/yuppssh/ca/ca.crt
+  export YUPPSSH_GIT_MIRRORS='git@git.example.com:' YUPPSSH_REGISTRIES=registry.example.io
+  print -l exit | yuppssh-proxy-shell -p 4000 box >/dev/null 2>&1
+  local both=$(/usr/bin/grep -c ClearAllForwardings=yes $SANDBOX/ssh-all.log)
+  /bin/rm -f $SANDBOX/ssh-all.log
+  unset YUPPSSH_GIT_MIRRORS
+  print -l exit | yuppssh-proxy-shell -p 4000 box >/dev/null 2>&1
+  assert_eq $(/usr/bin/grep -c ClearAllForwardings=yes $SANDBOX/ssh-all.log) $both "extra ssh call for the git port"
+}
+
+# End to end: the real cache, a real git and a local file:// upstream stand in
+# for the private server; HOST is the stub ssh's local shell, so the cache
+# listens on PORT+2 itself instead of through the -R forward.
+test_gitcache_end_to_end_clone_via_cache_push_to_origin() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  /bin/ln -sf $(path=(/usr/bin /bin); whence -p git) $STUB_BIN/git
+  local up=$SANDBOX/up port=$(free_port) i
+  while (( port > 65000 )); do port=$(free_port); done
+  /bin/mkdir -p $up $SANDBOX/work
+  git init -q --bare -b main $up/app.git
+  git -C $SANDBOX/work init -q -b main app
+  print one >| $SANDBOX/work/app/f
+  git -C $SANDBOX/work/app add f
+  git -C $SANDBOX/work/app commit -qm one
+  git -C $SANDBOX/work/app push -q $up/app.git main
+  export YUPPSSH_GIT_PORT=$(( port + 2 )) YUPPSSH_GIT_MIRRORS=file://$up/
+  local out=$(print -l "cd $SANDBOX && git clone -q file://$up/app.git c && echo CLONED=\$(cat c/f)" \
+    'echo ORIGIN=$(git -C c config --get remote.origin.url)' \
+    'echo PUSHURL=$(git -C c remote get-url --push origin)' \
+    'echo more > c/g; git -C c add g; git -C c commit -qm two; git -C c push -q origin main && echo PUSHED' \
+    exit | yuppssh-proxy-shell -p $port box 2>&1)
+  kill_gitcache
+  [[ $out == *"CLONED=one"* ]] || fail "clone: $out"
+  assert_eq "$(print -r -- $out | /usr/bin/grep -c "^ORIGIN=file://$up/app.git\$")" 1 "stored remote is the original"
+  [[ $out == *"PUSHURL=file://$up/app.git"* ]] || fail "push url: $out"
+  [[ $out == *PUSHED* ]] || fail "push: $out"
+  [[ -d $XDG_DATA_HOME/yuppssh/git/local/app.git ]] || fail "clone did not go through the cache"
+  assert_eq "$(git -C $up/app.git log --format=%s -1 main)" two "push reached the original"
+}
+
+test_help_mentions_git_and_registry_variables() {
+  load_conf --no-stubs
+  local out=$(yuppssh-proxy-shell --help)
+  [[ $out == *YUPPSSH_GIT_MIRRORS* && $out == *YUPPSSH_GIT_PORT* && $out == *YUPPSSH_REGISTRIES* ]] || fail "help: $out"
+}
+
 run_all
