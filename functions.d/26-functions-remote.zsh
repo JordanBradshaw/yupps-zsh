@@ -2013,10 +2013,24 @@ function _zc_yuppssh_cache_redact() {
     print -r -- ${1//(#b)(:\/\/)[^\/[:space:]@]##@/$match[1]}
 }
 
+##? _zc_yuppssh_cache_urlencode PATH - print PATH percent-encoded byte by byte, keeping / and the unreserved characters
+function _zc_yuppssh_cache_urlencode() {
+    emulate -L zsh
+    local LC_ALL=C c out=
+    for c in ${(s::)1}; do
+        if [[ $c == [A-Za-z0-9._~/-] ]]; then
+            out+=$c
+        else
+            out+=$(printf '%%%02X' "'$c")
+        fi
+    done
+    print -r -- $out
+}
+
 ##? _zc_yuppssh_cache_git PORT URL... - mirror each URL (under a YUPPSSH_GIT_MIRRORS prefix) and, recursively, the submodules named in .gitmodules on every branch, through the git cache on 127.0.0.1:PORT; prints each repository and its result; fails if one did not mirror
 function _zc_yuppssh_cache_git() {
     emulate -L zsh
-    local port=$1 url key rpath up line ref blob sub name code shown gd refs out
+    local port=$1 url key rpath up line ref blob sub name code shown gd refs out lt rc
     local mdir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/git bad=0 reply_file
     reply_file=$(command mktemp) || return 1
     local -a queue=("${@[2,-1]}") mirrors=(${=YUPPSSH_GIT_MIRRORS}) lines
@@ -2037,8 +2051,8 @@ function _zc_yuppssh_cache_git() {
         fi
         (( ${+seen[$key/$rpath]} )) && continue
         seen[$key/$rpath]=1
-        code=$(command curl -sS -o $reply_file -w '%{http_code}' \
-            "http://127.0.0.1:$port/.yuppssh/refresh/$key/${rpath// /%20}" 2>&1)
+        code=$(command curl -gsS -o $reply_file -w '%{http_code}' \
+            "http://127.0.0.1:$port/.yuppssh/refresh/$key/$(_zc_yuppssh_cache_urlencode $rpath)?confirm=1" 2>&1)
         shown=$(_zc_yuppssh_cache_redact $url)
         if [[ $code != 200 ]]; then
             print -r -- "FAIL  $shown: HTTP $code $(_zc_yuppssh_cache_redact "$(command head -c 200 $reply_file 2>/dev/null)")"
@@ -2058,12 +2072,19 @@ function _zc_yuppssh_cache_git() {
             continue
         }
         for ref in ${(f)refs}; do
-            blob=$(command git -C $gd rev-parse -q --verify "$ref:.gitmodules" 2>/dev/null) || continue
+            lt=$(command git -C $gd ls-tree "$ref" -- .gitmodules 2>&1) || {
+                print -r -- "FAIL  $shown: cannot read ${ref#refs/heads/}: $(_zc_yuppssh_cache_redact "$lt")"
+                bad=1
+                continue
+            }
+            [[ -n $lt ]] || continue
+            blob=${${(s: :)${lt%%$'\t'*}}[3]}
             (( ${+blobs["$url $blob"]} )) && continue
             blobs["$url $blob"]=1
-            out=$(command git -C $gd config -z --blob $blob --get-regexp '^submodule\..*\.url$' 2>&1; print -n x)
-            out=${out%x}
-            if [[ $out != *$'\0'* && -n $out ]]; then
+            out=$(command git -C $gd config -z --blob $blob --get-regexp '^submodule\..*\.url$' 2>&1; print -n "x$?")
+            rc=${out##*x}
+            out=${out%x*}
+            if (( rc > 1 )) || [[ $out != *$'\0'* && -n $out ]]; then
                 print -r -- "FAIL  $shown: bad .gitmodules on ${ref#refs/heads/}: $(_zc_yuppssh_cache_redact "$out")"
                 bad=1
                 continue

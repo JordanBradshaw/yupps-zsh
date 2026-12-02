@@ -31,8 +31,9 @@ class Client:
         self.ctx = ssl.create_default_context(cafile=cacert)
         self.conn = None
 
-    def get(self, path, headers=None, sink=None):
-        """GET path; returns (status, body or None when sink drains it)."""
+    def get(self, path, headers=None, sink=False):
+        """GET path; returns (status, body), or with sink (status, (bytes, sha256 hex))
+        reading and dropping the body. Each attempt starts its count and hash afresh."""
         for attempt in (0, 1):
             try:
                 if self.conn is None:
@@ -42,14 +43,14 @@ class Client:
                 self.conn.request("GET", path, headers=headers or {})
                 r = self.conn.getresponse()
                 if sink:
-                    n = 0
+                    n, h = 0, hashlib.sha256()
                     while True:
                         chunk = r.read(1 << 20)
                         if not chunk:
                             break
                         n += len(chunk)
-                        sink.update(chunk)
-                    return r.status, n
+                        h.update(chunk)
+                    return r.status, (n, h.hexdigest())
                 return r.status, r.read()
             except (http.client.HTTPException, OSError):
                 self.conn = None
@@ -58,10 +59,10 @@ class Client:
 
 
 def blob(c, repo, desc, indent):
-    h = hashlib.sha256()
-    st, n = c.get("/v2/%s/blobs/%s" % (repo, desc["digest"]), sink=h)
+    st, got = c.get("/v2/%s/blobs/%s" % (repo, desc["digest"]), sink=True)
     size = desc.get("size", 0)
-    ok = st == 200 and n == size and "sha256:" + h.hexdigest() == desc["digest"]
+    n, hx = got if st == 200 else (0, "")
+    ok = st == 200 and n == size and "sha256:" + hx == desc["digest"]
     why = "" if st == 200 else " HTTP %d" % st
     if st == 200 and n != size:
         why = " short/long read: %d of %d bytes" % (n, size)
@@ -69,6 +70,24 @@ def blob(c, repo, desc, indent):
         why = " digest mismatch"
     print("%s%s %s (%.1f MB)%s" % (indent, "ok  " if ok else "FAIL", desc["digest"][:19], size / 1e6, why))
     return ok
+
+
+def plat_name(p):
+    return "/".join(x for x in (p.get("os"), p.get("architecture"), p.get("variant")) if x)
+
+
+def leaf_platform(c, repo, digest):
+    """Platform of an unlabeled index entry: from its image config; None for a nested index."""
+    st, body = c.get("/v2/%s/manifests/%s" % (repo, digest), {"Accept": ACCEPT})
+    if st != 200:
+        raise ValueError("manifest %s: HTTP %d" % (digest[:19], st))
+    m = json.loads(body)
+    if m.get("mediaType") in INDEXES or "manifests" in m:
+        return None
+    st, body = c.get("/v2/%s/blobs/%s" % (repo, m["config"]["digest"]))
+    if st != 200:
+        raise ValueError("config %s: HTTP %d" % (m["config"]["digest"][:19], st))
+    return json.loads(body)
 
 
 def manifest(c, repo, ref, platform, indent, stats):
@@ -82,12 +101,14 @@ def manifest(c, repo, ref, platform, indent, stats):
     if m.get("mediaType") in INDEXES or "manifests" in m:
         for d in m["manifests"]:
             p = d.get("platform")
-            name = "/".join(x for x in ((p or {}).get("os"), (p or {}).get("architecture"), (p or {}).get("variant")) if x)
-            if p and (p.get("os") == "unknown" or p.get("architecture") == "unknown"):
+            if p is None and d.get("mediaType") not in INDEXES:
+                p = leaf_platform(c, repo, d["digest"])
+            nested = p is None
+            name = "" if nested else plat_name(p)
+            if not nested and (p.get("os") == "unknown" or p.get("architecture") == "unknown"):
                 stats["skipped"] += 1
                 continue
-            nested = d.get("mediaType") in INDEXES
-            if platform and p and not nested and not (name == platform or name.startswith(platform + "/")):
+            if platform and not nested and not (name == platform or name.startswith(platform + "/")):
                 continue
             print("%s%s %s" % (indent, name or "?", d["digest"][:19]))
             ok &= manifest(c, repo, d["digest"], platform, indent + "  ", stats)
@@ -112,11 +133,15 @@ def main():
         st, body = c.get("/v2/_catalog?n=1000")
         if st != 200:
             sys.exit("catalog: HTTP %d" % st)
+        bad = 0
         for repo in sorted(json.loads(body).get("repositories") or []):
             st, body = c.get("/v2/%s/tags/list" % repo)
-            tags = (json.loads(body).get("tags") or []) if st == 200 else []
-            print(" ".join([repo] + sorted(tags)))
-        return
+            if st != 200:
+                print("%s (tags: HTTP %d)" % (repo, st))
+                bad = 1
+                continue
+            print(" ".join([repo] + sorted(json.loads(body).get("tags") or [])))
+        sys.exit(bad)
     bad = 0
     for ref in a.refs:
         if "@" in ref:

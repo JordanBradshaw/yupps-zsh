@@ -325,6 +325,12 @@ def make_handler(cache):
                 path = clean_path(unquote(sub))
                 if key not in cache.mirrors or path is None:
                     return self.fail(404, "not found")
+                if "confirm=1" in url.query.split("&"):
+                    # Sleep out the fetch throttle (no lock held) so the refresh
+                    # below is a real attempt, not a throttled reply.
+                    wait = cache.attempted.get(key + "/" + path, 0) + FETCH_INTERVAL - time.time()
+                    if wait > 0:
+                        time.sleep(min(wait, FETCH_INTERVAL))
                 err = cache.refresh(key, path)
                 if err:
                     return self.fail(502, "cannot mirror %s/%s: %s" % (key, path, err))

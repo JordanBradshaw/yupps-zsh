@@ -6,7 +6,7 @@
 
 typeset -g REPO_DIR=${0:A:h:h}
 typeset -g CACHE_BIN=$REPO_DIR/bin/zc-git-cache
-zmodload zsh/system
+zmodload zsh/system zsh/datetime
 source $REPO_DIR/tests/lib.zsh
 
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
@@ -126,6 +126,20 @@ test_refresh_endpoint_reports_state() {
   sleep 0.3
   assert_eq "$(curl -s $u/local/app)" stale offline
   assert_eq "$(curl -s -o /dev/null -w '%{http_code}' $u/local/nosuch)" 502 uncached
+}
+
+test_refresh_confirm_waits_out_the_throttle_and_fetches() {
+  setup_upstream; export YUPPSSH_GIT_FETCH_INTERVAL=1; start_server
+  cd $SANDBOX
+  local u=http://127.0.0.1:$PORT/.yuppssh/refresh
+  assert_eq "$(curl -s $u/local/app)" cloned first
+  print two >| work/app/a
+  git -C work/app commit -qam app2
+  git -C work/app push -q $UP/app.git main
+  local t0=$EPOCHREALTIME
+  assert_eq "$(curl -s "$u/local/app?confirm=1")" ok confirmed
+  (( EPOCHREALTIME - t0 >= 0.5 )) || fail "did not wait the throttle out"
+  assert_eq "$(git -C $SANDBOX/data/yuppssh/git/local/app.git log --format=%s -1 main)" app2 "fetched"
 }
 
 test_protocol_v2() {

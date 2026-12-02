@@ -3267,6 +3267,10 @@ for arch in ("amd64", "arm64"):
 I = "application/vnd.oci.image.index.v1+json"
 descs.append({"mediaType": M, "digest": descs[0]["digest"], "size": descs[0]["size"], "platform": {"os": "unknown", "architecture": "unknown"}})
 idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": descs}).encode()
+if mode == "unlabeled":
+    for dd in descs[:2]:
+        dd.pop("platform")
+    idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": descs[:1]}).encode()
 if mode == "nested":
     put("/v2/%s/manifests/sha256:%s" % (name, hashlib.sha256(idx).hexdigest()), idx, I)
     idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": [{"mediaType": I, "digest": "sha256:" + hashlib.sha256(idx).hexdigest(), "size": len(idx)}]}).encode()
@@ -3307,9 +3311,7 @@ test_cache_image_pulls_index_manifests_and_blobs_through_tls_zot() {
   local out rc
   out=$(yuppssh-cache image --platform linux/arm64 reg.example.io/team/app:1.0 2>&1); rc=$?
   local st=$(_zc_yuppssh_cache_status 2>&1)
-  local out2 rc2
-  out2=$(yuppssh-cache image reg.example.io/team/app:1.0 reg.example.io/team/missing 2>&1); rc2=$?
-  # cold cache: upstream gone, every object still comes from the cache
+  # cold cache: upstream gone (before anything but the filtered prefill ran), every object still comes from the cache
   kill $UPPID
   /bin/sleep 0.3
   local cold=$(python3 - $CP $CA <<'EOF'
@@ -3336,15 +3338,18 @@ for d in [json.loads(raw)["config"]] + json.loads(raw)["layers"]:
 print("COLD-OK", n)
 EOF
   2>&1)
+  local out2 rc2
+  out2=$(yuppssh-cache image reg.example.io/team/missing 2>&1); rc2=$?
   kill $CPID
   assert_eq $rc 0 "rc: $out"
   [[ $out == *"team/app:1.0"* && $out == *"linux/arm64"* && $out != *"linux/amd64"* ]] || fail "platform filter: $out"
   [[ $out == *"skipped 1 unknown/unknown"* ]] || fail "attestation count: $out"
   assert_eq "$(print -r -- $out | /usr/bin/grep -c '^ *ok ')" 2 "config + layer: $out"
+  [[ $cold != *amd64* ]] || fail "cold: $cold"
   [[ $out != *FAIL* ]] || fail "failure: $out"
   [[ $st == *"registry cache: up, 127.0.0.1:$CP"* && $st == *"team/app 1.0"* ]] || fail "status: $st"
   assert_eq $rc2 1 "missing image rc"
-  [[ $out2 == *"linux/amd64"* && $out2 == *"FAIL manifest"* ]] || fail "all platforms and a failure: $out2"
+  [[ $out2 == *"FAIL manifest"* ]] || fail "a failure: $out2"
   [[ $cold == *"COLD-OK 2"* ]] || fail "cold cache: $cold"
 }
 
@@ -3379,7 +3384,7 @@ d = "sha256:" + hashlib.sha256(good).hexdigest()
 class C:
     def __init__(s, body): s.body = body
     def get(s, path, headers=None, sink=None):
-        sink.update(s.body); return 200, len(s.body)
+        return 200, (len(s.body), hashlib.sha256(s.body).hexdigest())
 print("good", g["blob"](C(good), "r", {"digest": d, "size": 5}, ""))
 print("short", g["blob"](C(good[:3]), "r", {"digest": d, "size": 5}, ""))
 print("bad", g["blob"](C(b"HELLO"), "r", {"digest": d, "size": 5}, ""))
@@ -3462,6 +3467,142 @@ test_cache_git_stale_upstream_fails() {
   kill_gitcache
   assert_eq $rc 1 "stale rc"
   [[ $out == *"stale: upstream unreachable"* ]] || fail "stale: $out"
+}
+
+test_cache_image_unlabeled_leaf_platform_comes_from_its_config() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped)"; return 0 }
+  load_conf --no-stubs
+  stub_cache_tools
+  start_image_cache
+  push_test_image $UPPORT team/un 1.0 unlabeled || { kill $UPPID $CPID; fail "push" }
+  local no yes rc1 rc2
+  no=$(yuppssh-cache image --platform linux/arm64 reg.example.io/team/un:1.0 2>&1); rc1=$?
+  yes=$(yuppssh-cache image --platform linux/amd64 reg.example.io/team/un:1.0 2>&1); rc2=$?
+  kill $UPPID $CPID
+  assert_eq $rc1 1 "unlabeled amd64 leaf is not arm64: $no"
+  [[ $no == *"no image matches platform linux/arm64"* ]] || fail "msg: $no"
+  assert_eq $rc2 0 "amd64 rc: $yes"
+  [[ $yes == *"linux/amd64"* ]] || fail "amd64: $yes"
+}
+
+test_cache_prefetch_retry_starts_with_a_fresh_hash_and_count() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local out=$(python3 - <<EOF 2>&1
+import hashlib, types
+src = open("$REPO_DIR/bin/zc-registry-prefetch").read().replace("\nmain()\n", "\n")
+g = {}
+exec(compile(src, "p", "exec"), g)
+body = b"0123456789" * 10
+calls = []
+class R:
+    status = 200
+    def __init__(s, reset): s.reset, s.chunks = reset, [body[:40], body[40:]]
+    def read(s, n=None):
+        if not s.chunks: return b""
+        c = s.chunks.pop(0)
+        if s.reset and not s.chunks: raise ConnectionResetError("mid-stream")
+        return c
+class Conn:
+    def __init__(s, *a, **k): pass
+    def request(s, *a, **k): pass
+    def getresponse(s):
+        calls.append(1); return R(len(calls) == 1)
+g["http"].client.HTTPSConnection = Conn
+g["socket"] = types.SimpleNamespace(create_connection=lambda *a, **k: object())
+c = g["Client"].__new__(g["Client"])
+c.port, c.server, c.conn = 1, "x", None
+c.ctx = types.SimpleNamespace(wrap_socket=lambda raw, server_hostname=None: raw)
+d = "sha256:" + hashlib.sha256(body).hexdigest()
+print("result", g["blob"](c, "r", {"digest": d, "size": len(body)}, ""), len(calls))
+EOF
+)
+  [[ $out == *"result True 2"* && $out == *"ok  "* ]] || fail "$out"
+}
+
+test_cache_status_reports_a_failing_tag_listing() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped)"; return 0 }
+  load_conf --no-stubs
+  stub_cache_tools
+  local out=$(python3 - <<EOF 2>&1
+import json
+src = open("$REPO_DIR/bin/zc-registry-prefetch").read().replace("\nmain()\n", "\n")
+g = {}
+exec(compile(src, "p", "exec"), g)
+class C:
+    def __init__(s, *a): pass
+    def get(s, path, headers=None, sink=False):
+        if path.startswith("/v2/_catalog"): return 200, json.dumps({"repositories": ["a", "b"]}).encode()
+        if path == "/v2/a/tags/list": return 200, json.dumps({"tags": ["1"]}).encode()
+        return 500, b""
+g["Client"] = C
+import sys
+sys.argv = ["x", "--port", "1", "--cacert", "x", "--server", "x", "--list"]
+try:
+    g["main"]()
+except SystemExit as e:
+    print("exit", e.code)
+EOF
+)
+  [[ $out == *"a 1"* && $out == *"b (tags: HTTP 500)"* && $out == *"exit 1"* ]] || fail "$out"
+}
+
+# mirror_of NAME: a --mirror clone of $SANDBOX/up/NAME.git as the cache keeps it.
+mirror_of() {
+  local d=$XDG_DATA_HOME/yuppssh/git/local
+  /bin/mkdir -p ${d:h}/local
+  git clone -q --mirror "$SANDBOX/up/$1.git" "$d/$1.git"
+}
+
+# A curl that always answers refresh with ok and logs its arguments.
+stub_refresh_curl() {
+  stub_cmd curl 'for a; do [ "$p" = -o ] && o=$a; p=$a; done; echo "$@" >> '$SANDBOX'/curl.log; echo ok > "$o"; printf 200'
+}
+
+test_cache_git_unreadable_tree_is_an_error_not_no_submodules() {
+  load_conf --no-stubs
+  stub_cache_tools
+  mk_up app
+  mirror_of app
+  stub_refresh_curl
+  local gd=$XDG_DATA_HOME/yuppssh/git/local/app.git
+  local c=$(print -r -- $'tree 0000000000000000000000000000000000000001\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n\nbroken' | git -C $gd hash-object -t commit -w --literally --stdin)
+  git -C $gd update-ref refs/heads/broken $c
+  local out rc
+  out=$(YUPPSSH_GIT_MIRRORS=file://$SANDBOX/up/ _zc_yuppssh_cache_git 1 file://$SANDBOX/up/app.git 2>&1); rc=$?
+  assert_eq $rc 1 "rc: $out"
+  [[ $out == *"cannot read broken"* ]] || fail "msg: $out"
+}
+
+test_cache_git_url_path_is_fully_encoded_and_globbing_off() {
+  load_conf --no-stubs
+  stub_cache_tools
+  mk_up 'a#b c[1]'
+  mirror_of 'a#b c[1]'
+  stub_refresh_curl
+  local out rc
+  out=$(YUPPSSH_GIT_MIRRORS=file://$SANDBOX/up/ _zc_yuppssh_cache_git 1 "file://$SANDBOX/up/a#b c[1].git" 2>&1); rc=$?
+  assert_eq $rc 0 "rc: $out"
+  local log=$(<$SANDBOX/curl.log)
+  [[ $log == *" -gsS "* || $log == "-gsS "* ]] || fail "no globoff: $log"
+  [[ $log == *"/.yuppssh/refresh/local/a%23b%20c%5B1%5D?confirm=1"* ]] || fail "url: $log"
+}
+
+test_cache_git_confirmed_prefill_runs_a_real_refresh() {
+  load_conf --no-stubs
+  stub_cache_tools
+  mk_up app
+  export YUPPSSH_GIT_PORT=$(free_port) YUPPSSH_GIT_MIRRORS=file://$SANDBOX/up/ YUPPSSH_GIT_FETCH_INTERVAL=1
+  local out rc
+  out=$(yuppssh-cache git file://$SANDBOX/up/app.git 2>&1); rc=$?
+  assert_eq $rc 0 "first: $out"
+  print two >| $SANDBOX/work/app/x
+  git -C $SANDBOX/work/app commit -qam two
+  git -C $SANDBOX/work/app push -q "$SANDBOX/up/app.git" main
+  out=$(yuppssh-cache git file://$SANDBOX/up/app.git 2>&1); rc=$?
+  kill_gitcache
+  assert_eq $rc 0 "second: $out"
+  assert_eq "$(git -C $XDG_DATA_HOME/yuppssh/git/local/app.git log --format=%s -1 main)" two "mirror has it"
 }
 
 run_all
