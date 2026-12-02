@@ -3267,6 +3267,22 @@ for arch in ("amd64", "arm64"):
 I = "application/vnd.oci.image.index.v1+json"
 descs.append({"mediaType": M, "digest": descs[0]["digest"], "size": descs[0]["size"], "platform": {"os": "unknown", "architecture": "unknown"}})
 idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": descs}).encode()
+def pushblob(data, ctype):
+    return dict(blob(data), mediaType=ctype)
+def pushman(cfgtype, cfgdata, **extra):
+    cfg = pushblob(cfgdata, cfgtype)
+    m = json.dumps({"schemaVersion": 2, "mediaType": M, "config": cfg, "layers": []}).encode()
+    dg = "sha256:" + hashlib.sha256(m).hexdigest()
+    put("/v2/%s/manifests/%s" % (name, dg), m, M)
+    return dict({"mediaType": M, "digest": dg, "size": len(m)}, **extra)
+if mode == "labelednest":
+    inner = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": [dict(descs[1], platform={"os": "linux", "architecture": "arm64", "variant": "v8"})]}).encode()
+    idg = "sha256:" + hashlib.sha256(inner).hexdigest()
+    put("/v2/%s/manifests/%s" % (name, idg), inner, I)
+    idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": [{"mediaType": I, "digest": idg, "size": len(inner), "platform": {"os": "linux", "architecture": "arm64"}}]}).encode()
+if mode == "artifact":
+    art = pushman("application/vnd.example.opaque.v1+json", b"opaque")
+    idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": [art, descs[1]]}).encode()
 if mode == "unlabeled":
     for dd in descs[:2]:
         dd.pop("platform")
@@ -3603,6 +3619,32 @@ test_cache_git_confirmed_prefill_runs_a_real_refresh() {
   kill_gitcache
   assert_eq $rc 0 "second: $out"
   assert_eq "$(git -C $XDG_DATA_HOME/yuppssh/git/local/app.git log --format=%s -1 main)" two "mirror has it"
+}
+
+test_cache_image_labeled_nested_index_is_followed_by_its_leaf_platform() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped)"; return 0 }
+  load_conf --no-stubs
+  stub_cache_tools
+  start_image_cache
+  push_test_image $UPPORT team/ln 1.0 labelednest || { kill $UPPID $CPID; fail "push" }
+  local out rc
+  out=$(yuppssh-cache image --platform linux/arm64/v8 reg.example.io/team/ln:1.0 2>&1); rc=$?
+  kill $UPPID $CPID
+  assert_eq $rc 0 "rc: $out"
+  [[ $out == *"linux/arm64/v8"* ]] || fail "leaf: $out"
+}
+
+test_cache_image_opaque_artifact_is_skipped_not_fatal() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped)"; return 0 }
+  load_conf --no-stubs
+  stub_cache_tools
+  start_image_cache
+  push_test_image $UPPORT team/art 1.0 artifact || { kill $UPPID $CPID; fail "push" }
+  local out rc
+  out=$(yuppssh-cache image --platform linux/arm64 reg.example.io/team/art:1.0 2>&1); rc=$?
+  kill $UPPID $CPID
+  assert_eq $rc 0 "rc: $out"
+  [[ $out == *"linux/arm64"* && $out == *"skipped 1 non-image artifact"* ]] || fail "out: $out"
 }
 
 run_all

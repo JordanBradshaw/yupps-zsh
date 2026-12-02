@@ -53,7 +53,14 @@ MAX_LINE = 1024
 MAX_TRAILERS = 64
 SLICE = 65536
 MAX_BODY = int(os.environ.get("YUPPSSH_GIT_MAX_BODY", 256 * 1024 * 1024))
+MAX_CONFIRM = int(os.environ.get("YUPPSSH_GIT_MAX_CONFIRM", 4))
 MAX_SPOOL = int(os.environ.get("YUPPSSH_GIT_MAX_SPOOL", 8))
+
+
+class Wait(Exception):
+    def __init__(self, seconds):
+        super().__init__(seconds)
+        self.seconds = seconds
 
 
 class BodyError(Exception):
@@ -138,6 +145,8 @@ class Cache:
         self.loglock = threading.Lock()
         self.locks = {}
         self.attempted = {}
+        self.started = {}
+        self.confirm_slots = threading.Semaphore(MAX_CONFIRM)
         self.failed = {}
         self.verified = {}
         self.spool_slots = threading.Semaphore(MAX_SPOOL)
@@ -234,9 +243,24 @@ class Cache:
             self.verified.pop(directory, None)
             return "mirror is for a different upstream"
 
-    def refresh(self, key, path):
+    def confirm_refresh(self, key, path, arrival):
+        """refresh() whose result is a fetch (or clone) that STARTED after
+        ARRIVAL: a throttled call sleeps the remaining interval, outside the
+        lock, and tries again; a fetch another request started after ARRIVAL
+        counts as well. Returns (reason or None, "timeout" when it gave up)."""
+        deadline = arrival + 2 * FETCH_INTERVAL + self.fetch_timeout
+        while True:
+            try:
+                return self.refresh(key, path, arrival), False
+            except Wait as w:
+                if time.time() + w.seconds > deadline:
+                    return None, True
+                time.sleep(w.seconds)
+
+    def refresh(self, key, path, arrival=None):
         """Make the mirror current. Returns None, or a reason string when no
-        usable mirror exists."""
+        usable mirror exists. With ARRIVAL (a confirmed refresh), raises Wait
+        instead of answering from a throttled or older attempt."""
         prefixes = self.mirrors.get(key)
         if not prefixes:
             return "unknown mirror key"
@@ -249,8 +273,12 @@ class Cache:
             exists = os.path.isdir(directory)
             if exists and self.remote_url(directory) == upstream:
                 self.verified[directory] = upstream
-                if time.time() - self.attempted.get(name, 0) < FETCH_INTERVAL:
-                    return None
+                left = self.attempted.get(name, 0) + FETCH_INTERVAL - time.time()
+                if left > 0:
+                    if arrival is None or self.started.get(name, 0) >= arrival:
+                        return None
+                    raise Wait(left)
+                self.started[name] = time.time()
                 reason = self.run_git(
                     ["-C", directory, "remote", "update", "--prune"], self.fetch_timeout
                 )
@@ -264,7 +292,10 @@ class Cache:
                 return None
             failed = self.failed.get(name)
             if failed and time.time() - failed[0] < FETCH_INTERVAL:
-                return failed[1]
+                if arrival is None or failed[0] >= arrival:
+                    return failed[1]
+                raise Wait(failed[0] + FETCH_INTERVAL - time.time())
+            self.started[name] = time.time()
             tmp, old = directory + ".tmp", directory + ".old"
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(os.path.dirname(directory), exist_ok=True)
@@ -326,12 +357,16 @@ def make_handler(cache):
                 if key not in cache.mirrors or path is None:
                     return self.fail(404, "not found")
                 if "confirm=1" in url.query.split("&"):
-                    # Sleep out the fetch throttle (no lock held) so the refresh
-                    # below is a real attempt, not a throttled reply.
-                    wait = cache.attempted.get(key + "/" + path, 0) + FETCH_INTERVAL - time.time()
-                    if wait > 0:
-                        time.sleep(min(wait, FETCH_INTERVAL))
-                err = cache.refresh(key, path)
+                    if not cache.confirm_slots.acquire(blocking=False):
+                        return self.fail(503, "too many confirmed refreshes in progress")
+                    try:
+                        err, timed_out = cache.confirm_refresh(key, path, time.time())
+                    finally:
+                        cache.confirm_slots.release()
+                    if timed_out:
+                        return self.fail(503, "no fresh fetch of %s/%s in time" % (key, path))
+                else:
+                    err = cache.refresh(key, path)
                 if err:
                     return self.fail(502, "cannot mirror %s/%s: %s" % (key, path, err))
                 body = (cache.state.get(key + "/" + path, "ok") + "\n").encode()

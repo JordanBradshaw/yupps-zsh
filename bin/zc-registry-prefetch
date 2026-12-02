@@ -21,6 +21,8 @@ ACCEPT = ", ".join([
     "application/vnd.oci.image.manifest.v1+json",
     "application/vnd.docker.distribution.manifest.v2+json",
 ])
+CONFIGS = ("application/vnd.oci.image.config.v1+json",
+           "application/vnd.docker.container.image.v1+json")
 INDEXES = ("application/vnd.oci.image.index.v1+json",
            "application/vnd.docker.distribution.manifest.list.v2+json")
 
@@ -77,13 +79,17 @@ def plat_name(p):
 
 
 def leaf_platform(c, repo, digest):
-    """Platform of an unlabeled index entry: from its image config; None for a nested index."""
+    """Platform of an unlabeled index entry from its image config: a dict;
+    None for a nested index; False for something that is not an image
+    (its config is not an image config)."""
     st, body = c.get("/v2/%s/manifests/%s" % (repo, digest), {"Accept": ACCEPT})
     if st != 200:
         raise ValueError("manifest %s: HTTP %d" % (digest[:19], st))
     m = json.loads(body)
     if m.get("mediaType") in INDEXES or "manifests" in m:
         return None
+    if (m.get("config") or {}).get("mediaType") not in CONFIGS:
+        return False
     st, body = c.get("/v2/%s/blobs/%s" % (repo, m["config"]["digest"]))
     if st != 200:
         raise ValueError("config %s: HTTP %d" % (m["config"]["digest"][:19], st))
@@ -101,8 +107,13 @@ def manifest(c, repo, ref, platform, indent, stats):
     if m.get("mediaType") in INDEXES or "manifests" in m:
         for d in m["manifests"]:
             p = d.get("platform")
-            if p is None and d.get("mediaType") not in INDEXES:
+            if d.get("mediaType") in INDEXES:
+                p = None
+            elif p is None:
                 p = leaf_platform(c, repo, d["digest"])
+            if p is False:
+                stats["artifacts"] += 1
+                continue
             nested = p is None
             name = "" if nested else plat_name(p)
             if not nested and (p.get("os") == "unknown" or p.get("architecture") == "unknown"):
@@ -151,10 +162,12 @@ def main():
             tag = tag or "latest"
         print("%s:%s" % (repo, tag) if "@" not in ref else ref)
         try:
-            stats = {"leaves": 0, "skipped": 0}
+            stats = {"leaves": 0, "skipped": 0, "artifacts": 0}
             ok = manifest(c, repo, tag, a.platform, "  ", stats)
             if stats["skipped"]:
                 print("  (skipped %d unknown/unknown attestation manifest(s))" % stats["skipped"])
+            if stats["artifacts"]:
+                print("  (skipped %d non-image artifact(s))" % stats["artifacts"])
             if ok and not stats["leaves"]:
                 print("  FAIL no image matches platform %s" % (a.platform or "(any)"))
                 ok = False

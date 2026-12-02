@@ -142,6 +142,58 @@ test_refresh_confirm_waits_out_the_throttle_and_fetches() {
   assert_eq "$(git -C $SANDBOX/data/yuppssh/git/local/app.git log --format=%s -1 main)" app2 "fetched"
 }
 
+# A fetch that was already running when the confirmation arrived (it started
+# before and ends during the wait) must not count: confirm_refresh waits again
+# and makes its own attempt.
+test_confirm_makes_its_own_attempt_when_another_refresh_finishes_meanwhile() {
+  setup_upstream
+  local out=$(python3 - $CACHE_BIN $SANDBOX/data/yuppssh/git $PREFIX <<'EOF' 2>&1
+import importlib.machinery, importlib.util, sys, time
+loader = importlib.machinery.SourceFileLoader("zcgit", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("zcgit", loader))
+loader.exec_module(m)
+m.FETCH_INTERVAL = 0.5
+c = m.Cache(sys.argv[2], m.parse_mirrors([sys.argv[3]]), open("/dev/null", "a"))
+assert c.refresh("local", "app") is None
+fetches, real_run, real_sleep = [], c.run_git, time.sleep
+def run_git(args, timeout):
+    if "update" in args: fetches.append(time.time())
+    return real_run(args, timeout)
+c.run_git = run_git
+hooked = []
+def sleep(s):
+    if not hooked:
+        hooked.append(1)
+        c.attempted["local/app"] = time.time()
+        c.started["local/app"] = arrival - 1
+    real_sleep(s)
+m.time.sleep = sleep
+arrival = time.time()
+err, timed_out = c.confirm_refresh("local", "app", arrival)
+print("RESULT", err, timed_out, [f >= arrival for f in fetches])
+EOF
+)
+  [[ $out == *"RESULT None False [True]"* ]] || fail "$out"
+}
+
+test_confirms_over_the_limit_get_503_and_the_server_keeps_serving() {
+  setup_upstream
+  export YUPPSSH_GIT_FETCH_INTERVAL=3 YUPPSSH_GIT_MAX_CONFIRM=2
+  start_server
+  cd $SANDBOX
+  local u=http://127.0.0.1:$PORT/.yuppssh/refresh i
+  assert_eq "$(curl -s $u/local/app)" cloned first
+  for i in 1 2 3 4 5; do
+    curl -s -o /dev/null -w '%{http_code}\n' "$u/local/app?confirm=1" >| $SANDBOX/c$i &
+  done
+  sleep 0.5
+  local info=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/local/app/info/refs?service=git-upload-pack")
+  wait
+  local codes=$(cat $SANDBOX/c? | sort | tr '\n' ' ')
+  assert_eq $info 200 "info/refs while confirms wait"
+  assert_eq "$codes" "200 200 503 503 503 " "codes"
+}
+
 test_protocol_v2() {
   setup_upstream; start_server
   GIT_TRACE_PACKET=1 cgit -c protocol.version=2 clone -q ${PREFIX}app.git $SANDBOX/c 2>$SANDBOX/trace
