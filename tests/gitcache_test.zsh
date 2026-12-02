@@ -176,6 +176,32 @@ EOF
   [[ $out == *"RESULT None False [True]"* ]] || fail "$out"
 }
 
+# A clone that started before the confirmation arrived and failed after it is
+# not a fresh answer: the confirmation waits and clones again.
+test_confirm_retries_a_clone_that_failed_after_arrival_but_started_before() {
+  setup_upstream
+  local out=$(python3 - $CACHE_BIN $SANDBOX/data/yuppssh/git $PREFIX <<'EOF' 2>&1
+import importlib.machinery, importlib.util, sys, time
+loader = importlib.machinery.SourceFileLoader("zcgit", sys.argv[1])
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("zcgit", loader))
+loader.exec_module(m)
+m.FETCH_INTERVAL = 0.5
+c = m.Cache(sys.argv[2], m.parse_mirrors([sys.argv[3]]), open("/dev/null", "a"))
+arrival = time.time()
+c.failed["local/nosuch"] = (arrival + 0.01, "stale failure", arrival - 1)
+clones = []
+real = c.run_git
+def run_git(args, timeout):
+    if "clone" in args: clones.append(time.time())
+    return real(args, timeout)
+c.run_git = run_git
+err, timed_out = c.confirm_refresh("local", "nosuch", arrival)
+print("RESULT", err != "stale failure", timed_out, [t >= arrival for t in clones])
+EOF
+)
+  [[ $out == *"RESULT True False [True]"* ]] || fail "$out"
+}
+
 test_confirms_over_the_limit_get_503_and_the_server_keeps_serving() {
   setup_upstream
   export YUPPSSH_GIT_FETCH_INTERVAL=3 YUPPSSH_GIT_MAX_CONFIRM=2

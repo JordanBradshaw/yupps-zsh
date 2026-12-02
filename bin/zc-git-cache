@@ -247,7 +247,9 @@ class Cache:
         """refresh() whose result is a fetch (or clone) that STARTED after
         ARRIVAL: a throttled call sleeps the remaining interval, outside the
         lock, and tries again; a fetch another request started after ARRIVAL
-        counts as well. Returns (reason or None, "timeout" when it gave up)."""
+        counts as well. Returns (reason or None, True when it gave up). The
+        deadline only budgets the throttle waits; clones and fetches have their
+        own timeouts."""
         deadline = arrival + 2 * FETCH_INTERVAL + self.fetch_timeout
         while True:
             try:
@@ -291,11 +293,13 @@ class Cache:
                     self.log("fetched %s" % name)
                 return None
             failed = self.failed.get(name)
-            if failed and time.time() - failed[0] < FETCH_INTERVAL:
-                if arrival is None or failed[0] >= arrival:
+            if failed and failed[0] + FETCH_INTERVAL > time.time():
+                if arrival is None or failed[2] >= arrival:
                     return failed[1]
-                raise Wait(failed[0] + FETCH_INTERVAL - time.time())
-            self.started[name] = time.time()
+                left = failed[0] + FETCH_INTERVAL - time.time()
+                if left > 0:
+                    raise Wait(left)
+            began = self.started[name] = time.time()
             tmp, old = directory + ".tmp", directory + ".old"
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(os.path.dirname(directory), exist_ok=True)
@@ -305,7 +309,7 @@ class Cache:
                 self.verified.pop(directory, None)
                 if exists:
                     reason = "upstream changed and cannot be mirrored: " + reason
-                self.failed[name] = (time.time(), reason)
+                self.failed[name] = (time.time(), reason, began)
                 self.log("clone failed for %s: %s" % (name, reason))
                 return reason
             shutil.rmtree(old, ignore_errors=True)
