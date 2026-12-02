@@ -3234,9 +3234,9 @@ test_cache_status_when_down() {
 # Push a two-platform image index to the plain-http upstream zot at PORT as
 # NAME:TAG; prints nothing.
 push_test_image() {
-  python3 - $1 $2 $3 <<'EOF'
+  python3 - $1 $2 $3 ${4:-plain} <<'EOF'
 import hashlib, http.client, json, sys
-port, name, tag = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+port, name, tag, mode = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 def put(path, data, ctype):
     c = http.client.HTTPConnection("127.0.0.1", port)
     c.request("PUT", path, body=data, headers={"Content-Type": ctype})
@@ -3264,45 +3264,204 @@ for arch in ("amd64", "arm64"):
     m = json.dumps({"schemaVersion": 2, "mediaType": M, "config": cfg, "layers": [lay]}).encode()
     put("/v2/%s/manifests/%s" % (name, hashlib.sha256(m).hexdigest().join(["sha256:", ""])), m, M)
     descs.append({"mediaType": M, "digest": "sha256:" + hashlib.sha256(m).hexdigest(), "size": len(m), "platform": {"os": "linux", "architecture": arch}})
-idx = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": descs}).encode()
-put("/v2/%s/manifests/%s" % (name, tag), idx, "application/vnd.oci.image.index.v1+json")
+I = "application/vnd.oci.image.index.v1+json"
+descs.append({"mediaType": M, "digest": descs[0]["digest"], "size": descs[0]["size"], "platform": {"os": "unknown", "architecture": "unknown"}})
+idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": descs}).encode()
+if mode == "nested":
+    put("/v2/%s/manifests/sha256:%s" % (name, hashlib.sha256(idx).hexdigest()), idx, I)
+    idx = json.dumps({"schemaVersion": 2, "mediaType": I, "manifests": [{"mediaType": I, "digest": "sha256:" + hashlib.sha256(idx).hexdigest(), "size": len(idx)}]}).encode()
+put("/v2/%s/manifests/%s" % (name, tag), idx, I)
 EOF
+}
+
+# start_image_cache: upstream zot (plain http, $UPPORT) and the TLS cache zot
+# ($CP) registered as _zc_yuppssh_registry would; sets UPPID CPID CA.
+start_image_cache() {
+  local base=$SANDBOX/data/yuppssh n
+  UPPORT=$(free_port) CP=$(free_port) CA=$base/ca/ca.crt
+  /bin/mkdir -p $SANDBOX/upstream
+  print -r -- '{"distSpecVersion":"1.1.1","storage":{"rootDirectory":"'$SANDBOX'/upstream"},"http":{"address":"127.0.0.1","port":"'$UPPORT'"},"log":{"level":"error"}}' >| $SANDBOX/upstream.json
+  $REAL_ZOT serve $SANDBOX/upstream.json </dev/null >/dev/null 2>&1 &!
+  UPPID=$!
+  for n in {1..50}; do /usr/bin/curl -sf http://127.0.0.1:$UPPORT/v2/ >/dev/null && break; /bin/sleep 0.1; done
+  _zc_yuppssh_registry_ca $base reg.example.io
+  /bin/mkdir -p $base/registry
+  _zc_yuppssh_registry_config $base/registry $CP reg.example.io |
+    /usr/bin/sed 's|https://reg.example.io|http://127.0.0.1:'$UPPORT'|; s|"tlsVerify": true|"tlsVerify": false|; /credentialsFile/d' >| $base/registry/zot.json
+  $REAL_ZOT serve $base/registry/zot.json </dev/null >/dev/null 2>&1 &!
+  CPID=$!
+  print -r -- $CPID >| $SANDBOX/yuppssh-registry.pid
+  print -r -- $CP >| $SANDBOX/yuppssh-registry.port
+  print -r -- $(_zc_yuppssh_starttime $CPID) >| $SANDBOX/yuppssh-registry.start
+  for n in {1..50}; do /usr/bin/curl -sf --cacert $CA --resolve reg.example.io:$CP:127.0.0.1 https://reg.example.io:$CP/v2/ >/dev/null && break; /bin/sleep 0.1; done
+  export YUPPSSH_REGISTRIES=reg.example.io
+  function _zc_yuppssh_registry() { REPLY=$CP }
 }
 
 test_cache_image_pulls_index_manifests_and_blobs_through_tls_zot() {
   [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped: no zot, curl, python3 or openssl)"; return 0 }
   load_conf --no-stubs
   stub_cache_tools
-  local base=$SANDBOX/data/yuppssh up=$(free_port) cp=$(free_port) n
-  /bin/mkdir -p $SANDBOX/upstream
-  print -r -- '{"distSpecVersion":"1.1.1","storage":{"rootDirectory":"'$SANDBOX'/upstream"},"http":{"address":"127.0.0.1","port":"'$up'"},"log":{"level":"error"}}' >| $SANDBOX/upstream.json
-  $REAL_ZOT serve $SANDBOX/upstream.json </dev/null >/dev/null 2>&1 &!
-  local upid=$!
-  for n in {1..50}; do /usr/bin/curl -sf http://127.0.0.1:$up/v2/ >/dev/null && break; /bin/sleep 0.1; done
-  push_test_image $up team/app 1.0 || { kill $upid; fail "push" }
-  _zc_yuppssh_registry_ca $base reg.example.io
-  /bin/mkdir -p $base/registry
-  _zc_yuppssh_registry_config $base/registry $cp reg.example.io |
-    /usr/bin/sed 's|https://reg.example.io|http://127.0.0.1:'$up'|; s|"tlsVerify": true|"tlsVerify": false|; /credentialsFile/d' >| $base/registry/zot.json
-  $REAL_ZOT serve $base/registry/zot.json </dev/null >/dev/null 2>&1 &!
-  local cpid=$!
-  for n in {1..50}; do /usr/bin/curl -sf --cacert $base/ca/ca.crt --resolve reg.example.io:$cp:127.0.0.1 https://reg.example.io:$cp/v2/ >/dev/null && break; /bin/sleep 0.1; done
-  export YUPPSSH_REGISTRIES=reg.example.io
-  function _zc_yuppssh_registry() { REPLY=$cp }
+  start_image_cache
+  push_test_image $UPPORT team/app 1.0 || { kill $UPPID $CPID; fail "push" }
   local out rc
   out=$(yuppssh-cache image --platform linux/arm64 reg.example.io/team/app:1.0 2>&1); rc=$?
-  local cat=$(/usr/bin/curl -s --cacert $base/ca/ca.crt --resolve reg.example.io:$cp:127.0.0.1 https://reg.example.io:$cp/v2/_catalog)
-  local st=$(XDG_RUNTIME_DIR=$SANDBOX; _zc_yuppssh_cache_status 2>&1)
+  local st=$(_zc_yuppssh_cache_status 2>&1)
   local out2 rc2
   out2=$(yuppssh-cache image reg.example.io/team/app:1.0 reg.example.io/team/missing 2>&1); rc2=$?
-  kill $cpid $upid
+  # cold cache: upstream gone, every object still comes from the cache
+  kill $UPPID
+  /bin/sleep 0.3
+  local cold=$(python3 - $CP $CA <<'EOF'
+import hashlib, json, socket, ssl, sys, http.client
+port, ca = int(sys.argv[1]), sys.argv[2]
+ctx = ssl.create_default_context(cafile=ca)
+def get(path):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=20)
+    c = http.client.HTTPSConnection("reg.example.io", timeout=20)
+    c.sock = ctx.wrap_socket(raw, server_hostname="reg.example.io")
+    c.request("GET", path, headers={"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"})
+    r = c.getresponse(); b = r.read()
+    assert r.status == 200, (path, r.status)
+    return b
+idx = json.loads(get("/v2/team/app/manifests/1.0"))
+arm = [d for d in idx["manifests"] if d["platform"]["architecture"] == "arm64"][0]
+raw = get("/v2/team/app/manifests/" + arm["digest"])
+assert "sha256:" + hashlib.sha256(raw).hexdigest() == arm["digest"], "manifest digest"
+n = 0
+for d in [json.loads(raw)["config"]] + json.loads(raw)["layers"]:
+    b = get("/v2/team/app/blobs/" + d["digest"])
+    assert len(b) == d["size"] and "sha256:" + hashlib.sha256(b).hexdigest() == d["digest"], d
+    n += 1
+print("COLD-OK", n)
+EOF
+  2>&1)
+  kill $CPID
   assert_eq $rc 0 "rc: $out"
   [[ $out == *"team/app:1.0"* && $out == *"linux/arm64"* && $out != *"linux/amd64"* ]] || fail "platform filter: $out"
+  [[ $out == *"skipped 1 unknown/unknown"* ]] || fail "attestation count: $out"
   assert_eq "$(print -r -- $out | /usr/bin/grep -c '^ *ok ')" 2 "config + layer: $out"
   [[ $out != *FAIL* ]] || fail "failure: $out"
-  [[ $cat == *team/app* ]] || fail "not cached: $cat"
+  [[ $st == *"registry cache: up, 127.0.0.1:$CP"* && $st == *"team/app 1.0"* ]] || fail "status: $st"
   assert_eq $rc2 1 "missing image rc"
   [[ $out2 == *"linux/amd64"* && $out2 == *"FAIL manifest"* ]] || fail "all platforms and a failure: $out2"
+  [[ $cold == *"COLD-OK 2"* ]] || fail "cold cache: $cold"
+}
+
+test_cache_image_platform_must_match_and_nested_indexes_are_followed() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped)"; return 0 }
+  load_conf --no-stubs
+  stub_cache_tools
+  start_image_cache
+  push_test_image $UPPORT team/app 1.0 || { kill $UPPID $CPID; fail "push" }
+  push_test_image $UPPORT team/nest 1.0 nested || { kill $UPPID $CPID; fail "push nested" }
+  local none nested rc1 rc2
+  none=$(yuppssh-cache image --platform linux/s390x reg.example.io/team/app:1.0 2>&1); rc1=$?
+  nested=$(yuppssh-cache image --platform linux/arm64 reg.example.io/team/nest:1.0 2>&1); rc2=$?
+  kill $UPPID $CPID
+  assert_eq $rc1 1 "no platform match is a failure"
+  [[ $none == *"no image matches platform linux/s390x"* ]] || fail "msg: $none"
+  assert_eq $rc2 0 "nested rc: $nested"
+  [[ $nested == *"linux/arm64"* && $nested != *"linux/amd64"* && $nested == *"skipped 1 unknown/unknown"* ]] || fail "nested: $nested"
+  assert_eq "$(print -r -- $nested | /usr/bin/grep -c '^ *ok ')" 2 "nested blobs"
+}
+
+test_cache_prefetch_blob_size_and_digest_are_checked() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local out=$(python3 - <<EOF 2>&1
+import hashlib
+src = open("$REPO_DIR/bin/zc-registry-prefetch").read().replace("\nmain()\n", "\n")
+g = {}
+exec(compile(src, "p", "exec"), g)
+good = b"hello"
+d = "sha256:" + hashlib.sha256(good).hexdigest()
+class C:
+    def __init__(s, body): s.body = body
+    def get(s, path, headers=None, sink=None):
+        sink.update(s.body); return 200, len(s.body)
+print("good", g["blob"](C(good), "r", {"digest": d, "size": 5}, ""))
+print("short", g["blob"](C(good[:3]), "r", {"digest": d, "size": 5}, ""))
+print("bad", g["blob"](C(b"HELLO"), "r", {"digest": d, "size": 5}, ""))
+EOF
+)
+  [[ $out == *"good True"* && $out == *"short False"* && $out == *"short/long read: 3 of 5"* && $out == *"bad False"* && $out == *"digest mismatch"* ]] || fail "$out"
+}
+
+test_cache_status_reports_registry_inventory_errors() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local base=$SANDBOX/data/yuppssh
+  /bin/mkdir -p $base/ca $base/registry
+  print x >| $base/ca/ca.crt
+  /bin/sleep 30 &!
+  local sp=$!
+  print -r -- $sp >| $SANDBOX/yuppssh-registry.pid
+  print -r -- 9 >| $SANDBOX/yuppssh-registry.port
+  function _zc_yuppssh_is_zot() { true }
+  local out=$(YUPPSSH_REGISTRIES=a.example.io _zc_yuppssh_cache_status 2>&1)
+  kill $sp
+  [[ $out == *"registry cache: up, 127.0.0.1:9"* && $out == *"cannot list cached images:"* ]] || fail "status: $out"
+}
+
+# mk_up NAME [FILES...]: bare $SANDBOX/up/NAME.git with one commit holding
+# the files FILE=CONTENT.
+mk_up() {
+  local n=$1 f w=$SANDBOX/work/$1
+  shift
+  /bin/mkdir -p $SANDBOX/up $w
+  git init -q --bare -b main "$SANDBOX/up/$n.git"
+  git -C $w init -q -b main
+  print x >| $w/x
+  for f in "$@"; do print -r -- "${f#*=}" >| $w/${f%%=*}; done
+  git -C $w add -A
+  git -C $w commit -qm c
+  git -C $w push -q "$SANDBOX/up/$n.git" main
+}
+
+test_cache_git_redacts_credentials_handles_spaces_and_bad_gitmodules() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local up=$SANDBOX/up
+  mk_up 'my lib'
+  mk_up app '.gitmodules=[submodule "a"]
+	path = a
+	url = ../my lib.git
+[submodule "b"]
+	path = b
+	url = https://user:s3cret@h.example/x.git'
+  mk_up bad '.gitmodules=[submodule "a'
+  export YUPPSSH_GIT_PORT=$(free_port) YUPPSSH_GIT_MIRRORS=file://$up/
+  local out rc
+  out=$(yuppssh-cache git file://$up/app.git 2>&1); rc=$?
+  local out2 rc2
+  out2=$(yuppssh-cache git file://$up/bad.git 2>&1); rc2=$?
+  local out3=$(YUPPSSH_GIT_MIRRORS="https://user:s3cret@h.example/ file://$up/" yuppssh-cache status 2>&1)
+  kill_gitcache
+  [[ $out != *s3cret* && $out2 != *s3cret* && $out3 != *s3cret* ]] || fail "password leaked: $out $out3"
+  [[ $out == *"ok    file://$up/my lib.git"* ]] || fail "space url not mirrored: $out"
+  [[ $out == *"skip  https://h.example/x.git (not under"* ]] || fail "redacted skip: $out"
+  assert_eq $rc 1 "skip rc"
+  assert_eq $rc2 1 "bad .gitmodules rc"
+  [[ $out2 == *"bad .gitmodules on main"* ]] || fail "malformed: $out2"
+  [[ $out3 == *"for https://h.example/"* ]] || fail "status prefix: $out3"
+}
+
+test_cache_git_stale_upstream_fails() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local up=$SANDBOX/up
+  mk_up app
+  export YUPPSSH_GIT_PORT=$(free_port) YUPPSSH_GIT_MIRRORS=file://$up/ YUPPSSH_GIT_FETCH_INTERVAL=0.1
+  local out rc
+  out=$(yuppssh-cache git file://$up/app.git 2>&1); rc=$?
+  assert_eq $rc 0 "first: $out"
+  /bin/mv $up $SANDBOX/up.gone
+  /bin/sleep 0.3
+  out=$(yuppssh-cache git file://$up/app.git 2>&1); rc=$?
+  kill_gitcache
+  assert_eq $rc 1 "stale rc"
+  [[ $out == *"stale: upstream unreachable"* ]] || fail "stale: $out"
 }
 
 run_all

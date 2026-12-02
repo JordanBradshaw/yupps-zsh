@@ -113,6 +113,21 @@ test_clone_fetch_offline() {
   grep -q 'serving last copy' $SANDBOX/data/git-cache.log || fail "offline not logged"
 }
 
+test_refresh_endpoint_reports_state() {
+  setup_upstream; start_server
+  local u=http://127.0.0.1:$PORT/.yuppssh/refresh
+  assert_eq "$(curl -s $u/local/app)" cloned first
+  sleep 0.3
+  assert_eq "$(curl -s $u/local/app)" ok second
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' $u/nokey/app)" 404 unknown-key
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' $u/local/..%2Fx)" 404 encoded
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' $u/local/..)" 404 dotdot
+  mv $UP $SANDBOX/up.gone
+  sleep 0.3
+  assert_eq "$(curl -s $u/local/app)" stale offline
+  assert_eq "$(curl -s -o /dev/null -w '%{http_code}' $u/local/nosuch)" 502 uncached
+}
+
 test_protocol_v2() {
   setup_upstream; start_server
   GIT_TRACE_PACKET=1 cgit -c protocol.version=2 clone -q ${PREFIX}app.git $SANDBOX/c 2>$SANDBOX/trace

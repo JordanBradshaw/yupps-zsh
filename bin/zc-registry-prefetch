@@ -8,6 +8,7 @@ index fetches each platform's manifest), then the config and layer blobs, all
 read and dropped. --list prints "REPO TAG..." for each cached repository."""
 
 import argparse
+import hashlib
 import http.client
 import json
 import socket
@@ -41,9 +42,14 @@ class Client:
                 self.conn.request("GET", path, headers=headers or {})
                 r = self.conn.getresponse()
                 if sink:
-                    while r.read(1 << 20):
-                        pass
-                    return r.status, None
+                    n = 0
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        n += len(chunk)
+                        sink.update(chunk)
+                    return r.status, n
                 return r.status, r.read()
             except (http.client.HTTPException, OSError):
                 self.conn = None
@@ -52,13 +58,21 @@ class Client:
 
 
 def blob(c, repo, desc, indent):
-    st, _ = c.get("/v2/%s/blobs/%s" % (repo, desc["digest"]), sink=True)
+    h = hashlib.sha256()
+    st, n = c.get("/v2/%s/blobs/%s" % (repo, desc["digest"]), sink=h)
     size = desc.get("size", 0)
-    print("%s%s %s (%.1f MB)" % (indent, "ok  " if st == 200 else "FAIL", desc["digest"][:19], size / 1e6))
-    return st == 200
+    ok = st == 200 and n == size and "sha256:" + h.hexdigest() == desc["digest"]
+    why = "" if st == 200 else " HTTP %d" % st
+    if st == 200 and n != size:
+        why = " short/long read: %d of %d bytes" % (n, size)
+    elif st == 200 and not ok:
+        why = " digest mismatch"
+    print("%s%s %s (%.1f MB)%s" % (indent, "ok  " if ok else "FAIL", desc["digest"][:19], size / 1e6, why))
+    return ok
 
 
-def manifest(c, repo, ref, platform, indent):
+def manifest(c, repo, ref, platform, indent, stats):
+    """True if every selected leaf image cached; stats counts leaves/skipped."""
     st, body = c.get("/v2/%s/manifests/%s" % (repo, ref), {"Accept": ACCEPT})
     if st != 200:
         print("%sFAIL manifest %s: HTTP %d" % (indent, ref[:19], st))
@@ -67,15 +81,18 @@ def manifest(c, repo, ref, platform, indent):
     ok = True
     if m.get("mediaType") in INDEXES or "manifests" in m:
         for d in m["manifests"]:
-            p = d.get("platform") or {}
-            name = "/".join(x for x in (p.get("os"), p.get("architecture"), p.get("variant")) if x)
-            if p.get("os") == "unknown" or p.get("architecture") == "unknown":
+            p = d.get("platform")
+            name = "/".join(x for x in ((p or {}).get("os"), (p or {}).get("architecture"), (p or {}).get("variant")) if x)
+            if p and (p.get("os") == "unknown" or p.get("architecture") == "unknown"):
+                stats["skipped"] += 1
                 continue
-            if platform and not (name == platform or name.startswith(platform + "/")):
+            nested = d.get("mediaType") in INDEXES
+            if platform and p and not nested and not (name == platform or name.startswith(platform + "/")):
                 continue
             print("%s%s %s" % (indent, name or "?", d["digest"][:19]))
-            ok &= manifest(c, repo, d["digest"], None, indent + "  ")
+            ok &= manifest(c, repo, d["digest"], platform, indent + "  ", stats)
         return ok
+    stats["leaves"] += 1
     for d in [m["config"]] + m.get("layers", []):
         ok &= blob(c, repo, d, indent)
     return ok
@@ -109,7 +126,13 @@ def main():
             tag = tag or "latest"
         print("%s:%s" % (repo, tag) if "@" not in ref else ref)
         try:
-            ok = manifest(c, repo, tag, a.platform, "  ")
+            stats = {"leaves": 0, "skipped": 0}
+            ok = manifest(c, repo, tag, a.platform, "  ", stats)
+            if stats["skipped"]:
+                print("  (skipped %d unknown/unknown attestation manifest(s))" % stats["skipped"])
+            if ok and not stats["leaves"]:
+                print("  FAIL no image matches platform %s" % (a.platform or "(any)"))
+                ok = False
         except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
             print("  FAIL %s" % e)
             ok = False

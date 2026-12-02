@@ -2006,10 +2006,17 @@ function _zc_yuppssh_cache_resolve() {
     print -r -- $head${(j:/:)parts}${parts:+/}$rel
 }
 
+##? _zc_yuppssh_cache_redact TEXT - print TEXT without the user:password@ part of any URL in it
+function _zc_yuppssh_cache_redact() {
+    emulate -L zsh
+    setopt extended_glob
+    print -r -- ${1//(#b)(:\/\/)[^\/[:space:]@]##@/$match[1]}
+}
+
 ##? _zc_yuppssh_cache_git PORT URL... - mirror each URL (under a YUPPSSH_GIT_MIRRORS prefix) and, recursively, the submodules named in .gitmodules on every branch, through the git cache on 127.0.0.1:PORT; prints each repository and its result; fails if one did not mirror
 function _zc_yuppssh_cache_git() {
     emulate -L zsh
-    local port=$1 url key rpath up line ref blob sub name code
+    local port=$1 url key rpath up line ref blob sub name code shown gd refs out
     local mdir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/git bad=0 reply_file
     reply_file=$(command mktemp) || return 1
     local -a queue=("${@[2,-1]}") mirrors=(${=YUPPSSH_GIT_MIRRORS}) lines
@@ -2024,28 +2031,46 @@ function _zc_yuppssh_cache_git() {
             [[ $line == path=* ]] && rpath=${line#path=}
         done
         if [[ -z $key || -z $rpath ]]; then
-            print -r -- "skip  $url (not under YUPPSSH_GIT_MIRRORS)"
+            print -r -- "skip  $(_zc_yuppssh_cache_redact $url) (not under YUPPSSH_GIT_MIRRORS)"
             bad=1
             continue
         fi
         (( ${+seen[$key/$rpath]} )) && continue
         seen[$key/$rpath]=1
         code=$(command curl -sS -o $reply_file -w '%{http_code}' \
-            "http://127.0.0.1:$port/$key/$rpath/info/refs?service=git-upload-pack" 2>&1)
+            "http://127.0.0.1:$port/.yuppssh/refresh/$key/${rpath// /%20}" 2>&1)
+        shown=$(_zc_yuppssh_cache_redact $url)
         if [[ $code != 200 ]]; then
-            print -r -- "FAIL  $url: HTTP $code $(command head -c 200 $reply_file 2>/dev/null)"
+            print -r -- "FAIL  $shown: HTTP $code $(_zc_yuppssh_cache_redact "$(command head -c 200 $reply_file 2>/dev/null)")"
             bad=1
-            command rm -f -- $reply_file
             continue
         fi
-        command rm -f -- $reply_file
-        print -r -- "ok    $url"
-        for ref in ${(f)"$(command git -C $mdir/$key/$rpath.git for-each-ref --format='%(refname)' refs/heads 2>/dev/null)"}; do
-            blob=$(command git -C $mdir/$key/$rpath.git rev-parse -q --verify "$ref:.gitmodules" 2>/dev/null) || continue
+        if [[ $(<$reply_file) == stale ]]; then
+            print -r -- "FAIL  $shown: stale: upstream unreachable (serving the last copy)"
+            bad=1
+        else
+            print -r -- "ok    $shown"
+        fi
+        gd=$mdir/$key/$rpath.git
+        refs=$(command git -C $gd for-each-ref --format='%(refname)' refs/heads 2>&1) || {
+            print -r -- "FAIL  $shown: cannot list branches: $(_zc_yuppssh_cache_redact "$refs")"
+            bad=1
+            continue
+        }
+        for ref in ${(f)refs}; do
+            blob=$(command git -C $gd rev-parse -q --verify "$ref:.gitmodules" 2>/dev/null) || continue
             (( ${+blobs["$url $blob"]} )) && continue
             blobs["$url $blob"]=1
-            for line in ${(f)"$(command git -C $mdir/$key/$rpath.git config --blob $blob --get-regexp '^submodule\..*\.url$' 2>/dev/null)"}; do
-                sub=${line##* }
+            out=$(command git -C $gd config -z --blob $blob --get-regexp '^submodule\..*\.url$' 2>&1; print -n x)
+            out=${out%x}
+            if [[ $out != *$'\0'* && -n $out ]]; then
+                print -r -- "FAIL  $shown: bad .gitmodules on ${ref#refs/heads/}: $(_zc_yuppssh_cache_redact "$out")"
+                bad=1
+                continue
+            fi
+            for line in ${(0)out}; do
+                [[ -n $line ]] || continue
+                sub=${line#*$'\n'}
                 sub=$(_zc_yuppssh_cache_resolve $url $sub) || continue
                 queue+=($sub)
             done
@@ -2079,8 +2104,11 @@ function _zc_yuppssh_cache_status() {
     print -r -- "registry cache: $state, 127.0.0.1:$port${hosts:+, for ${(j:, :)hosts}}, $(_zc_yuppssh_cache_dir_size $base/registry/zot)"
     if [[ $state == up && -f $ca ]] && (( ${+commands[python3]} )); then
         local out
-        out=$(command python3 $_zc_remote_bin/zc-registry-prefetch --port $port --cacert $ca --server ${hosts[1]:-localhost} --list 2>&1) &&
+        if out=$(command python3 $_zc_remote_bin/zc-registry-prefetch --port $port --cacert $ca --server ${hosts[1]:-localhost} --list 2>&1); then
             [[ -n $out ]] && print -r -- "${(F)${(f)out}/#/  }"
+        else
+            print -r -- "  cannot list cached images: ${out:-failed}"
+        fi
     fi
     state=down
     port=${YUPPSSH_GIT_PORT:-5052}
@@ -2089,7 +2117,7 @@ function _zc_yuppssh_cache_status() {
         { port=$(<$REPLY/yuppssh-git-cache.port); token=$(<$REPLY/yuppssh-git-cache.token) } 2>/dev/null
         _zc_yuppssh_gitcache_healthy $port $pid $token && state=up
     fi
-    print -r -- "git cache: $state, 127.0.0.1:$port${mirrors:+, for ${(j:, :)mirrors}}, $(_zc_yuppssh_cache_dir_size $base/git)"
+    print -r -- "git cache: $state, 127.0.0.1:$port${mirrors:+, for ${(j:, :)${(f)"$(_zc_yuppssh_cache_redact ${(j:\n:)mirrors})"}}}, $(_zc_yuppssh_cache_dir_size $base/git)"
     local -a repos=($base/git/*/**/*.git(/N))
     local t
     for d in $repos; do
