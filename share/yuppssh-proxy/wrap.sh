@@ -40,25 +40,44 @@ if [ -t 2 ]; then
     c=$(printf '\033[1;33m') n=$(printf '\033[0m')
 fi
 printf '%s[yuppssh-proxy]%s %s via %s\n' "$c" "$n" "$tool" "$note" >&2
-# git push: without the cache's insteadOf entries, so a push URL set by hand
-# (remote.NAME.pushurl) that matches a cached prefix is not sent to the cache.
-if [ "$tool" = git ] && [ -n "${YUPPSSH_GIT_CONFIG_BASE:-}" ]; then
+# git push: without the cache's insteadOf entries (rc.bash: BASE entries
+# before them, N of them), so a push URL set by hand (remote.NAME.pushurl) that
+# matches a cached prefix is not sent to the cache. Entries added after them
+# are kept, shifted down.
+if [ "$tool" = git ] && [ -n "${YUPPSSH_GIT_CONFIG_BASE:-}" ] && [ -n "${YUPPSSH_GIT_CONFIG_N:-}" ]; then
     sub= skip=
     for a in "$@"; do
         if [ -n "$skip" ]; then skip=; continue; fi
         case $a in
-            -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) skip=1 ;;
+            -C | -c | --git-dir | --work-tree | --namespace | --super-prefix | --config-env | --attr-source | --shallow-file) skip=1 ;;
             -*) ;;
             *) sub=$a; break ;;
         esac
     done
     if [ "$sub" = push ]; then
-        if [ "$YUPPSSH_GIT_CONFIG_BASE" = 0 ]; then
-            unset GIT_CONFIG_COUNT
-        else
-            GIT_CONFIG_COUNT=$YUPPSSH_GIT_CONFIG_BASE
-            export GIT_CONFIG_COUNT
-        fi
+        b=$YUPPSSH_GIT_CONFIG_BASE n=$YUPPSSH_GIT_CONFIG_N t=${GIT_CONFIG_COUNT:-}
+        case $b$n$t in *[!0-9]* | '') ;; *)
+            eval "k=\${GIT_CONFIG_KEY_$b:-}"
+            if [ "$t" -ge $((b + n)) ] && [ "$n" -gt 0 ] && case $k in url.http://127.0.0.1:*) true ;; *) false ;; esac; then
+                i=$((b + n))
+                while [ "$i" -lt "$t" ]; do
+                    j=$((i - n))
+                    eval "GIT_CONFIG_KEY_$j=\$GIT_CONFIG_KEY_$i GIT_CONFIG_VALUE_$j=\$GIT_CONFIG_VALUE_$i; export GIT_CONFIG_KEY_$j GIT_CONFIG_VALUE_$j"
+                    i=$((i + 1))
+                done
+                i=$((t - n))
+                while [ "$i" -lt "$t" ]; do
+                    unset "GIT_CONFIG_KEY_$i" "GIT_CONFIG_VALUE_$i"
+                    i=$((i + 1))
+                done
+                if [ $((t - n)) -eq 0 ]; then
+                    unset GIT_CONFIG_COUNT
+                else
+                    GIT_CONFIG_COUNT=$((t - n))
+                    export GIT_CONFIG_COUNT
+                fi
+            fi ;;
+        esac
     fi
 fi
 # A shipped tool is the sibling tools/bin/TOOL, whatever PATH sudo left.

@@ -1021,21 +1021,44 @@ function _zc_yuppssh_is_gitcache() {
     (( $#cl >= 2 )) && [[ $cl[1]:t == zc-git-cache || $cl[2]:t == zc-git-cache ]]
 }
 
-##? _zc_yuppssh_listening PORT - succeed if something accepts connections on 127.0.0.1:PORT
-function _zc_yuppssh_listening() {
+##? _zc_yuppssh_rundir - $REPLY is the directory for runtime state: $XDG_RUNTIME_DIR, else a private per-user one under ${TMPDIR:-/tmp} (created mode 700; refused, with status 1, if it is not a real directory of yours with that mode)
+function _zc_yuppssh_rundir() {
     emulate -L zsh
+    if [[ -n $XDG_RUNTIME_DIR ]]; then
+        REPLY=$XDG_RUNTIME_DIR
+        return 0
+    fi
+    zmodload -F zsh/stat b:zstat 2>/dev/null
+    local d=${TMPDIR:-/tmp}/yuppssh-$UID
+    [[ -e $d || -L $d ]] || command mkdir -m 700 -- $d 2>/dev/null
+    [[ -d $d && ! -L $d && -O $d && $(zstat -s +mode $d 2>/dev/null) == drwx------ ]] || return 1
+    REPLY=$d
+}
+
+##? _zc_yuppssh_gitcache_healthy PORT PID TOKEN - succeed if the server on 127.0.0.1:PORT answers its health request (within 1 s per read) with that pid and token
+function _zc_yuppssh_gitcache_healthy() {
+    emulate -L zsh
+    local port=$1 pid=$2 token=$3 fd l body
+    [[ -n $token ]] || return 1
     zmodload zsh/net/tcp 2>/dev/null || return 1
-    ztcp 127.0.0.1 $1 2>/dev/null || return 1
-    ztcp -c $REPLY
+    ztcp 127.0.0.1 $port 2>/dev/null || return 1
+    fd=$REPLY
+    {
+        print -nu $fd -- $'GET /.yuppssh/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n'
+        while read -r -t 1 -u $fd l; do body+=$l; done
+    } always {
+        ztcp -c $fd
+    }
+    [[ $body == *"\"pid\": $pid,"* && $body == *"\"token\": \"$token\"}"* ]]
 }
 
 ##? _zc_yuppssh_gitcache_run - the locked part of _zc_yuppssh_gitcache; reads that function's variables (zsh dynamic scope)
 function _zc_yuppssh_gitcache_run() {
-    local pid oldport old= ready n
+    local pid oldport old= ready n line token cpid ok=
     { old=$(<$stored) } 2>/dev/null
     if pid=$(_zc_yuppssh_pid $pidfile) && _zc_yuppssh_is_gitcache $pid $startfile; then
-        { oldport=$(<$portfile) } 2>/dev/null
-        if [[ $old == "$mirrors" && $oldport == $port ]] && _zc_yuppssh_listening $port; then
+        { oldport=$(<$portfile); token=$(<$tokenfile) } 2>/dev/null
+        if [[ $old == "$mirrors" && $oldport == $port ]] && _zc_yuppssh_gitcache_healthy $port $pid $token; then
             REPLY=$port
             return 0
         fi
@@ -1046,28 +1069,37 @@ function _zc_yuppssh_gitcache_run() {
             zselect -t 10
         done
     fi
-    zf_rm -f -- $pidfile $portfile $startfile $stored
+    zf_rm -f -- $pidfile $portfile $startfile $stored $tokenfile
     zf_mkdir -p -- $base/git || { print -u2 "$name: cannot create $base/git; git cache off"; return 1 }
     ready=$rt/yuppssh-git-cache.ready.$$.$RANDOM
-    zf_rm -f -- $ready
+    zf_rm -f -- $ready $ready.pid
     command python3 $_zc_remote_bin/zc-git-cache --detach --ready $ready --port $port --root $base/git --log $base/git-cache.log $mirrors </dev/null >/dev/null 2>&1 &!
-    pid=$!
     zmodload zsh/zselect
-    for (( n = 0; n < 500; n++ )); do
-        [[ -s $ready ]] && break
-        kill -0 $pid 2>/dev/null || break
-        zselect -t 10
-    done
-    if [[ ! -s $ready ]] || ! kill -0 $pid 2>/dev/null; then
-        kill $pid 2>/dev/null
-        zf_rm -f -- $ready
+    {
+        for (( n = 0; n < ${YUPPSSH_GIT_READY_TIMEOUT:-5} * 100; n++ )); do
+            [[ -s $ready ]] && break
+            zselect -t 10
+        done
+        { line=$(<$ready) } 2>/dev/null
+        if [[ $line == "listening 127.0.0.1:$port pid="<1->" token="?* ]]; then
+            cpid=${${line#* pid=}%% *} token=${line##* token=} ok=1
+        fi
+    } always {
+        # Failure or Ctrl-C before the server is published: stop it.
+        if [[ -z $ok ]]; then
+            { cpid=$(<$ready.pid) } 2>/dev/null
+            [[ $cpid == <1-> ]] && kill $cpid 2>/dev/null
+        fi
+        zf_rm -f -- $ready $ready.pid
+    }
+    if [[ -z $ok ]]; then
         print -u2 "$name: the git cache failed to listen on 127.0.0.1:$port (port in use? YUPPSSH_GIT_PORT moves it); git cache off"
         return 1
     fi
-    zf_rm -f -- $ready
-    print -r -- $pid >| $pidfile
+    print -r -- $cpid >| $pidfile
     print -r -- $port >| $portfile
-    print -r -- $(_zc_yuppssh_starttime $pid) >| $startfile
+    print -r -- $(_zc_yuppssh_starttime $cpid) >| $startfile
+    print -r -- $token >| $tokenfile
     print -r -- "$mirrors" >| $stored
     REPLY=$port
 }
@@ -1075,9 +1107,9 @@ function _zc_yuppssh_gitcache_run() {
 ##? _zc_yuppssh_gitcache NAME - start the git cache (bin/zc-git-cache) for the prefixes in YUPPSSH_GIT_MIRRORS, restarting it when they changed or it does not answer; $REPLY is its port, $reply the KEY=PREFIX pairs. It stays up for later shells (a per-user lock serializes launches). Fails with a warning, never fatally
 function _zc_yuppssh_gitcache() {
     emulate -L zsh
-    local name=$1 port=${YUPPSSH_GIT_PORT:-5052} rt=${XDG_RUNTIME_DIR:-/tmp}
+    local name=$1 port=${YUPPSSH_GIT_PORT:-5052} rt
     local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh p line
-    local pidfile=$rt/yuppssh-git-cache.pid portfile=$rt/yuppssh-git-cache.port startfile=$rt/yuppssh-git-cache.start
+
     local stored=$base/git-cache.mirrors
     local -a mirrors=(${=YUPPSSH_GIT_MIRRORS}) keys
     reply=()
@@ -1104,6 +1136,13 @@ function _zc_yuppssh_gitcache() {
     reply=()
     for line in $keys; do reply+=(${line%% *}=${line#* }); done
     local -a keep=($reply)
+    local pidfile portfile startfile tokenfile
+    _zc_yuppssh_rundir || {
+        print -u2 "$name: ${TMPDIR:-/tmp}/yuppssh-$UID is not a private directory of yours; git cache off"
+        reply=()
+        return 1
+    }
+    rt=$REPLY pidfile=$REPLY/yuppssh-git-cache.pid portfile=$REPLY/yuppssh-git-cache.port startfile=$REPLY/yuppssh-git-cache.start tokenfile=$REPLY/yuppssh-git-cache.token
     zmodload -F zsh/files b:zf_mkdir b:zf_rm
     zmodload zsh/system
     integer lockfd rc

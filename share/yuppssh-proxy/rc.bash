@@ -31,9 +31,11 @@ if [ -n "$_yp_git_mirrors" ] && [ -n "$_yp_git_port" ]; then
     # not octal.
     case $_yp_n in '' | *[!0-9]*) _yp_n=0 ;; esac
     _yp_n=$((10#$_yp_n))
-    # The wrapper for git push drops the entries added here (a push URL set
-    # by hand would be rewritten to the read-only cache).
+    # The wrapper for git push drops the entries added here (BASE entries come
+    # before them, N are theirs); a push URL set by hand would otherwise be
+    # rewritten to the read-only cache.
     export YUPPSSH_GIT_CONFIG_BASE=$_yp_n
+    _yp_n0=$_yp_n
     for _yp_m in $_yp_git_mirrors; do
         _yp_k=${_yp_m%%=*} _yp_p=${_yp_m#*=}
         export "GIT_CONFIG_KEY_$_yp_n=url.http://127.0.0.1:$_yp_git_port/$_yp_k/.insteadOf" "GIT_CONFIG_VALUE_$_yp_n=$_yp_p"
@@ -42,8 +44,8 @@ if [ -n "$_yp_git_mirrors" ] && [ -n "$_yp_git_port" ]; then
         _yp_n=$((_yp_n + 1))
         _yp_git_prefixes="$_yp_git_prefixes${_yp_git_prefixes:+ }$_yp_p"
     done
-    export GIT_CONFIG_COUNT=$_yp_n
-    unset _yp_n _yp_m _yp_k _yp_p
+    export GIT_CONFIG_COUNT=$_yp_n YUPPSSH_GIT_CONFIG_N=$((_yp_n - _yp_n0))
+    unset _yp_n _yp_n0 _yp_m _yp_k _yp_p
 fi
 
 # git over ssh: OpenBSD nc speaks SOCKS5 (-X 5); socat SOCKS4A.

@@ -2908,13 +2908,13 @@ test_gitcache_end_to_end_clone_via_cache_push_to_origin() {
   local out=$(print -l "cd $SANDBOX && git clone -q file://$up/app.git c && echo CLONED=\$(cat c/f)" \
     'echo ORIGIN=$(git -C c config --get remote.origin.url)' \
     'echo PUSHURL=$(git -C c remote get-url --push origin)' \
-    'echo more > c/g; git -C c add g; git -C c commit -qm two; git -C c push -q origin main && echo PUSHED' \
+    'echo more > c/g; git -C c add g; git -C c commit -qm two; git -C c push -q origin main && echo PUSHED-$((6*7))' \
     exit | yuppssh-proxy-shell -p $port box 2>&1)
   kill_gitcache
   [[ $out == *"CLONED=one"* ]] || fail "clone: $out"
   assert_eq "$(print -r -- $out | /usr/bin/grep -c "^ORIGIN=file://$up/app.git\$")" 1 "stored remote is the original"
   [[ $out == *"PUSHURL=file://$up/app.git"* ]] || fail "push url: $out"
-  [[ $out == *PUSHED* ]] || fail "push: $out"
+  [[ $out == *PUSHED-42* ]] || fail "push: $out"
   [[ -d $XDG_DATA_HOME/yuppssh/git/local/app.git ]] || fail "clone did not go through the cache"
   assert_eq "$(git -C $up/app.git log --format=%s -1 main)" two "push reached the original"
 }
@@ -2999,19 +2999,121 @@ test_gitcache_push_with_explicit_pushurl_goes_to_origin() {
   local out=$(print -l "cd $SANDBOX && git clone -q file://$up/app.git c" \
     'git -C c config remote.origin.pushurl file://'$up'/app.git' \
     'echo a > c/a; git -C c add a; git -C c commit -qm explicit' \
-    'git -C c push -q origin main && echo PUSH1' \
+    'git -C c push -q origin main && echo PUSH1-$((6*7))' \
     'echo b > c/b; git -C c add b; git -C c commit -qm second' \
-    'git -c push.default=simple -C c push -q origin main && echo PUSH2' \
+    'git -c push.default=simple -C c push -q origin main && echo PUSH2-$((6*7))' \
     'git -C c config --unset remote.origin.pushurl; echo c > c/c; git -C c add c; git -C c commit -qm implicit' \
-    'git -C c push -q origin main && echo PUSH3' \
-    'git -C c fetch -q && echo FETCHED' \
+    'git -C c push -q origin main && echo PUSH3-$((6*7))' \
+    'git -C c fetch -q && echo FETCHED-$((6*7))' \
     'echo "BASE=${YUPPSSH_GIT_CONFIG_BASE-unset} N=$GIT_CONFIG_COUNT"' \
     exit | yuppssh-proxy-shell -p $port box 2>&1)
   kill_gitcache
-  [[ $out == *PUSH1* && $out == *PUSH2* && $out == *PUSH3* ]] || fail "pushes: $out"
-  [[ $out == *FETCHED* ]] || fail "fetch: $out"
+  [[ $out == *PUSH1-42* && $out == *PUSH2-42* && $out == *PUSH3-42* ]] || fail "pushes: $out"
+  [[ $out == *FETCHED-42* ]] || fail "fetch: $out"
   [[ $out == *"BASE=0 N=2"* ]] || fail "wrapper left the shell's config changed: $out"
   assert_eq "$(git -C $up/app.git log --format=%s -1 main)" implicit "push reached the original"
+}
+
+# Under a terminal with job control (an interactive zsh puts a background job
+# in its own process group, where setsid() fails) the server must still get
+# its own session and no controlling tty.
+test_gitcache_detaches_under_job_control() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  export YUPPSSH_GIT_PORT=$(free_port) YUPPSSH_GIT_MIRRORS=file:///srv/up/
+  print -r -- "source $CONF; _zc_yuppssh_gitcache n; print -r -- rc=\$?" >| $SANDBOX/drv.zsh
+  python3 -c 'import pty,sys; pty.spawn(sys.argv[1:])' $ZSH_BIN -fi $SANDBOX/drv.zsh </dev/null >$SANDBOX/drv.out 2>&1
+  local pid=$(<$SANDBOX/yuppssh-git-cache.pid) st
+  st=$(</proc/$pid/stat); st=(${(s: :)${st##*) }})
+  kill_gitcache
+  assert_eq $st[4] $pid "session id"
+  assert_eq $st[5] 0 "controlling tty"
+}
+
+test_gitcache_health_token_required_for_reuse() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port) fake=$SANDBOX/zc-git-cache
+  print -r -- $'import socket, time\ns = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(("127.0.0.1", '$port$')); s.listen()\nwhile True:\n    c, _ = s.accept(); c.close()' >| $fake
+  python3 $fake &!
+  local other=$!
+  /bin/sleep 0.4
+  print -r -- $other >| $SANDBOX/yuppssh-git-cache.pid
+  print -r -- $port >| $SANDBOX/yuppssh-git-cache.port
+  print -r -- $(_zc_yuppssh_starttime $other) >| $SANDBOX/yuppssh-git-cache.start
+  print -r -- tok >| $SANDBOX/yuppssh-git-cache.token
+  /bin/mkdir -p $XDG_DATA_HOME/yuppssh
+  print -r -- 'file:///srv/up/' >| $XDG_DATA_HOME/yuppssh/git-cache.mirrors
+  export YUPPSSH_GIT_PORT=$port
+  YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n 2>/dev/null || { kill $other; fail "start" }
+  local now=$(<$SANDBOX/yuppssh-git-cache.pid) alive=0
+  kill -0 $other 2>/dev/null && alive=1
+  kill $other 2>/dev/null
+  local body=$(/usr/bin/curl -s http://127.0.0.1:$port/.yuppssh/health)
+  kill_gitcache
+  assert_eq $alive 0 "listener that fails the health check kept"
+  [[ $now != $other && $body == *"\"pid\": $now,"* ]] || fail "not replaced by a real cache: $now $body"
+}
+
+test_gitcache_state_dir_fallback_is_private() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  unset XDG_RUNTIME_DIR
+  export TMPDIR=$SANDBOX/tmp YUPPSSH_GIT_PORT=$(free_port)
+  /bin/mkdir -p $TMPDIR
+  local d=$TMPDIR/yuppssh-$UID
+  YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n || fail "start"
+  [[ -e $d/yuppssh-git-cache.pid ]] || fail "state not in $d"
+  assert_eq "$(/usr/bin/stat -c %a $d)" 700 mode
+  kill $(<$d/yuppssh-git-cache.pid)
+  /bin/chmod 755 $d
+  local err=$(YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n 2>&1)
+  [[ $err == *"n: $d is not a private directory of yours; git cache off"* ]] || fail "loose mode: $err"
+}
+
+test_gitcache_unready_child_is_killed() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  # a "server" that records its pid and never becomes ready
+  local bin=$SANDBOX/bin2; /bin/mkdir -p $bin
+  print -r -- $'import os, sys, time\nr = sys.argv[sys.argv.index("--ready") + 1]\nopen(r + ".pid", "w").write(str(os.getpid()))\ntime.sleep(60)' >| $bin/zc-git-cache
+  _zc_remote_bin=$bin
+  export YUPPSSH_GIT_PORT=$(free_port) YUPPSSH_GIT_READY_TIMEOUT=1
+  local err=$(YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n 2>&1)
+  [[ $err == *"git cache off"* ]] || fail "warning: $err"
+  local left=$(/usr/bin/pgrep -fc -- "$bin/zc-git-cache")
+  /usr/bin/pkill -f -- "$bin/zc-git-cache"
+  assert_eq $left 0 "unready child left running"
+  [[ ! -e $SANDBOX/yuppssh-git-cache.pid ]] || fail "state published"
+}
+
+test_gitcache_push_option_values_and_appended_config() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  /bin/ln -sf $(path=(/usr/bin /bin); whence -p git) $STUB_BIN/git
+  local up=$SANDBOX/up alt=$SANDBOX/alt port=$(free_port)
+  while (( port > 65000 )); do port=$(free_port); done
+  /bin/mkdir -p $up $alt $SANDBOX/work
+  git init -q --bare -b main $up/app.git
+  git init -q --bare -b main $alt/app.git
+  git -C $SANDBOX/work init -q -b main app
+  print one >| $SANDBOX/work/app/f
+  git -C $SANDBOX/work/app add f
+  git -C $SANDBOX/work/app commit -qm one
+  git -C $SANDBOX/work/app push -q $up/app.git main
+  export YUPPSSH_GIT_PORT=$(( port + 2 )) YUPPSSH_GIT_MIRRORS=file://$up/
+  local out=$(print -l "cd $SANDBOX && git clone -q file://$up/app.git c" \
+    'git -C c config remote.origin.pushurl file://'$up'/app.git' \
+    'echo a > c/a; git -C c add a; git -C c commit -qm spaced' \
+    'git -C c --attr-source HEAD push -q origin main && echo PUSH1-$((6*7))' \
+    'echo b > c/b; git -C c add b; git -C c commit -qm appended' \
+    'n=$GIT_CONFIG_COUNT; export GIT_CONFIG_COUNT=$((n+1)) GIT_CONFIG_KEY_$n=url.file://'$alt'/.insteadOf GIT_CONFIG_VALUE_$n=file://'$up'/' \
+    'git -C c push -q origin main && echo PUSH2-$((6*7))' \
+    exit | yuppssh-proxy-shell -p $port box 2>&1)
+  kill_gitcache
+  [[ $out == *PUSH1-42* ]] || fail "--attr-source push: $out"
+  [[ $out == *PUSH2-42* ]] || fail "push with appended config: $out"
+  assert_eq "$(git -C $alt/app.git log --format=%s -1 main 2>/dev/null)" appended "the shell's own insteadOf survived the push"
 }
 
 test_help_mentions_git_and_registry_variables() {
