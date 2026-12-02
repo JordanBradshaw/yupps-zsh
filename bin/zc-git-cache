@@ -38,7 +38,7 @@ ROUTE_RE = re.compile(
     r"^/(?P<repo>.+)/(?P<rest>info/refs|git-upload-pack|git-receive-pack|HEAD|objects/info/packs"
     r"|objects/[0-9a-f]{2}/[0-9a-f]{38,62}|objects/pack/pack-[0-9a-f]+\.(?:pack|idx))$"
 )
-SIZE_RE = re.compile(rb"^([0-9A-Fa-f]+)(;[^\r\n]*)?\r\n$")
+SIZE_RE = re.compile(rb"^([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n$")
 MAX_LINE = 1024
 MAX_TRAILERS = 64
 SLICE = 65536
@@ -351,17 +351,19 @@ def make_handler(cache):
 
         def spool_body(self):
             """Read the request body in bounded slices into a temp file."""
-            te = self.headers.get("Transfer-Encoding")
+            tes = self.headers.get_all("Transfer-Encoding")
+            te = ",".join(tes) if tes else None
             cl = self.headers.get("Content-Length")
             if te is not None:
                 if cl is not None:
                     raise BodyError(400, "both Transfer-Encoding and Content-Length")
-                if te.strip().lower() != "chunked":
+                if [c.strip().lower() for c in te.split(",")] != ["chunked"]:
                     raise BodyError(501, "unsupported Transfer-Encoding")
             elif cl is not None:
                 if not re.fullmatch(r"[0-9]+", cl.strip()):
                     raise BodyError(400, "bad Content-Length")
-                if int(cl) > MAX_BODY:
+                digits = cl.strip().lstrip("0")
+                if len(digits) > len(str(MAX_BODY)) or int(digits or 0) > MAX_BODY:
                     raise BodyError(413, "request body too large")
             f = tempfile.TemporaryFile()
             try:

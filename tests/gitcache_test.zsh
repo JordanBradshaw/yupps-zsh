@@ -359,6 +359,11 @@ test_chunked_strict() {
   assert_eq $(http_status_raw "${h}${te}\r\n4\r\nabcd\r\n0\r\n") 400 eof-before-final-crlf
   assert_eq $(http_status_raw "${h}${te}Content-Length: 4\r\n\r\n4\r\nabcd\r\n0\r\n\r\n") 400 te-and-cl
   assert_eq $(http_status_raw "${h}Transfer-Encoding: gzip, chunked\r\n\r\n") 501 other-te
+  assert_eq $(http_status_raw "${h}${te}Transfer-Encoding: gzip\r\n\r\n0\r\n\r\n") 501 te-chunked-then-gzip
+  assert_eq $(http_status_raw "${h}Transfer-Encoding: gzip\r\n${te}\r\n0\r\n\r\n") 501 te-gzip-then-chunked
+  assert_eq $(http_status_raw "${h}Content-Length: $(printf '1%.0s' {1..5000})\r\n\r\n") 413 huge-content-length
+  local bws=$(http_status_raw "${h}${te}\r\n4 ;ext\r\nabcd\r\n0\r\n\r\n")
+  [[ $bws == (400|413|501|none) ]] && fail "BWS before chunk extension rejected: $bws"
   local code=$(http_status_raw "${h}${te}\r\n4;ext=1\r\nabcd\r\n0\r\nX-T: 1\r\n\r\n")
   [[ $code == (400|413|501) ]] && fail "valid chunked request with extension and trailer rejected: $code"
   return 0
