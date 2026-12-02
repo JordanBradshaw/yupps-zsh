@@ -432,4 +432,28 @@ test_ready_file_and_detach() {
   assert_eq $body "{\"pid\": $pid, \"token\": \"$token\"}" health
 }
 
+test_detach_reports_bind_failure() {
+  setup_upstream
+  local port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  python3 -c 'import socket,time
+s = socket.socket(); s.bind(("127.0.0.1", '$port')); s.listen(); time.sleep(20)' &!
+  local l=$!
+  sleep 0.5
+  local err rc
+  err=$(python3 $CACHE_BIN --detach --port $port --root $SANDBOX/data/yuppssh/git --log $SANDBOX/data/git-cache.log $PREFIX 2>&1 >/dev/null)
+  rc=$?
+  kill $l
+  (( rc != 0 )) || fail "exit status 0 although the port was taken"
+  [[ $err == *"Address already in use"* ]] || fail "no error message: [$err]"
+}
+
+test_detach_without_ready_waits_for_the_bind() {
+  setup_upstream
+  local port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+  python3 $CACHE_BIN --detach --port $port --root $SANDBOX/data/yuppssh/git --log $SANDBOX/data/git-cache.log $PREFIX || fail "start failed"
+  local body=$(curl -s http://127.0.0.1:$port/.yuppssh/health)
+  [[ $body == '{"pid": '* ]] || fail "not listening when the parent returned: [$body]"
+  kill ${${body#*: }%%,*}
+}
+
 run_all

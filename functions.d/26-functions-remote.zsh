@@ -1093,7 +1093,7 @@ function _zc_yuppssh_gitcache_run() {
         zf_rm -f -- $ready $ready.pid
     }
     if [[ -z $ok ]]; then
-        print -u2 "$name: the git cache failed to listen on 127.0.0.1:$port (port in use? YUPPSSH_GIT_PORT moves it); git cache off"
+        print -u2 "$name: the git cache failed to listen on 127.0.0.1:$port (port in use? find it with: ss -ltnp 'sport = :$port'; an old cache: pkill -f 'zc-git-cache .*--port $port'; YUPPSSH_GIT_PORT moves it); git cache off"
         return 1
     fi
     print -r -- $cpid >| $pidfile
@@ -1118,6 +1118,7 @@ function _zc_yuppssh_gitcache() {
         print -u2 "$name: YUPPSSH_GIT_PORT=$port is not a port; git cache off"
         return 1
     fi
+    port=$(( 10#$port ))
     for p in $mirrors; do
         if [[ ! $p =~ '^[A-Za-z0-9@._:/~+,-]+$' ]]; then
             print -u2 "$name: YUPPSSH_GIT_MIRRORS: unsupported characters in a prefix; git cache off"

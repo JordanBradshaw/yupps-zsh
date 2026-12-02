@@ -3116,6 +3116,30 @@ test_gitcache_push_option_values_and_appended_config() {
   assert_eq "$(git -C $alt/app.git log --format=%s -1 main 2>/dev/null)" appended "the shell's own insteadOf survived the push"
 }
 
+test_gitcache_port_with_leading_zero() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port)
+  export YUPPSSH_GIT_PORT=0$port
+  YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n || fail "start"
+  assert_eq $REPLY $port "canonical port"
+  assert_eq $(<$SANDBOX/yuppssh-git-cache.port) $port portfile
+  kill_gitcache
+}
+
+test_gitcache_port_taken_warning_says_how_to_find_it() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port)
+  python3 -c 'import socket,time
+s = socket.socket(); s.bind(("127.0.0.1", '$port')); s.listen(); time.sleep(20)' &!
+  local l=$!
+  /bin/sleep 0.5
+  local err=$(YUPPSSH_GIT_PORT=$port YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n 2>&1)
+  kill $l
+  [[ $err == *"ss -ltnp 'sport = :$port'"* && $err == *"pkill -f 'zc-git-cache .*--port $port'"* ]] || fail "hint: $err"
+}
+
 test_help_mentions_git_and_registry_variables() {
   load_conf --no-stubs
   local out=$(yuppssh-proxy-shell --help)

@@ -544,20 +544,38 @@ def main():
             f.write(text + "\n")
         os.rename(path + ".tmp", path)
 
+    status = None
     try:
         if args.detach:
+            # The parent waits for the child's startup result on a pipe.
+            rd, wr = os.pipe()
             if os.fork():
-                os._exit(0)
+                os.close(wr)
+                with os.fdopen(rd) as f:
+                    result = f.read()
+                if result.startswith("ok"):
+                    os._exit(0)
+                sys.stderr.write(result or "zc-git-cache: the server did not start\n")
+                sys.stderr.flush()
+                os._exit(1)
+            os.close(rd)
+            status = os.fdopen(wr, "w")
             os.setsid()
             if args.ready:
                 write_ready(args.ready + ".pid", str(os.getpid()))
         cache = Cache(args.root, mirrors, open(args.log, "a", buffering=1))
         server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(cache))
         server.daemon_threads = True
-    except Exception:
+    except Exception as e:
+        if status:
+            status.write("zc-git-cache: cannot start: %s\n" % e)
+            status.close()
         if args.ready:
             write_ready(args.ready, "failed")
         return 1
+    if status:
+        status.write("ok\n")
+        status.close()
     line = "listening 127.0.0.1:%d" % server.server_address[1]
     print(line, flush=True)
     if args.ready:
