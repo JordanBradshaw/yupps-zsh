@@ -22,7 +22,7 @@ case $tool in
         else
             note="nothing: the daemon pulls; run docker-proxy-on first"
         fi
-        if [ -n "$registries" ] && [ -e "$dropin" ] && grep -q '# yuppssh-proxy$' "$hosts" 2>/dev/null; then
+        if [ -n "$registries" ] && [ -e "$dropin" ] && grep -q '# yuppssh-proxy ' "$hosts" 2>/dev/null; then
             note="$note; $registries from the registry cache"
         fi ;;
     *)

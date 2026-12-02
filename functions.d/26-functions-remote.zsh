@@ -801,7 +801,7 @@ function _zc_yuppssh_registry_ca() {
     umask 077
     {
         zf_mkdir -p -- $ca $reg || return 1
-        zf_chmod 700 $ca $reg
+        zf_chmod 700 $ca $reg || return 1
         if [[ ! -s $ca/ca.key || ! -s $ca/ca.crt ]]; then
             t=$ca/new.$$
             {
@@ -812,12 +812,12 @@ function _zc_yuppssh_registry_ca() {
             } || { zf_rm -f -- $t.key $t.crt $ca/ca.key $ca/ca.crt; return 1 }
             zf_rm -f -- $ca/ca.srl
         fi
-        zf_chmod 600 $ca/ca.key
+        zf_chmod 600 $ca/ca.key || return 1
         { old=$(<$reg/hosts) } 2>/dev/null
         REPLY=0
         if [[ $old == $want && -s $reg/server.crt && -s $reg/server.key ]] &&
             command openssl verify -CAfile $ca/ca.crt $reg/server.crt >/dev/null 2>&1; then
-            zf_chmod 600 $reg/server.key
+            zf_chmod 600 $reg/server.key || return 1
             return 0
         fi
         t=$reg/new.$$
@@ -849,7 +849,7 @@ function _zc_yuppssh_registry_creds() {
     local h helper user pass out= got old= zero=00000000-0000-0000-0000-000000000000 k
     zmodload -F zsh/files b:zf_mkdir b:zf_chmod
     zf_mkdir -p -- $dir || return 1
-    zf_chmod 700 $dir
+    zf_chmod 700 $dir || return 1
     for h in "$@"; do
         user= pass= helper=
         if [[ -r $cfg ]] && (( ${+commands[jq]} )); then
@@ -889,18 +889,30 @@ function _zc_yuppssh_registry_creds() {
     { old=$(<$dir/credentials.json) } 2>/dev/null
     REPLY=0
     if [[ $old == $out ]]; then
-        zf_chmod 600 $dir/credentials.json
+        zf_chmod 600 $dir/credentials.json || return 1
         return 0
     fi
     _zc_yuppssh_write_private $dir/credentials.json $out || return 1
     REPLY=1
 }
 
-##? _zc_yuppssh_is_zot PID CONF - succeed if PID is running `zot serve CONF`
+##? _zc_yuppssh_starttime PID - print when PID started (field 22 of /proc/PID/stat); fails if there is no such process
+function _zc_yuppssh_starttime() {
+    emulate -L zsh
+    local st
+    { st=$(</proc/$1/stat) } 2>/dev/null || return 1
+    st=(${(s: :)${st##*) }})
+    [[ -n $st[20] ]] && print -r -- $st[20]
+}
+
+##? _zc_yuppssh_is_zot PID CONF STARTFILE - succeed if PID is the process that STARTFILE names (by start time) and runs `zot serve CONF`
 function _zc_yuppssh_is_zot() {
     emulate -L zsh
     local -a cl
-    local a
+    local a want now
+    { want=$(<$3) } 2>/dev/null
+    now=$(_zc_yuppssh_starttime $1) || return 1
+    [[ -n $want && $want == $now ]] || return 1
     { while IFS= read -r -d '' a; do cl+=($a); done </proc/$1/cmdline } 2>/dev/null
     (( $#cl >= 3 )) && [[ $cl[-2] == serve && $cl[-1] == $2 && ( $cl[1]:t == zot || $cl[2]:t == zot ) ]]
 }
@@ -920,7 +932,7 @@ function _zc_yuppssh_registry() {
     emulate -L zsh
     local name=$1 port=${YUPPSSH_REGISTRY_PORT:-5443} rt=${XDG_RUNTIME_DIR:-/tmp}
     local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh pid h
-    local dir=$base/registry pidfile=$rt/yuppssh-registry.pid portfile=$rt/yuppssh-registry.port
+    local dir=$base/registry pidfile=$rt/yuppssh-registry.pid portfile=$rt/yuppssh-registry.port startfile=$rt/yuppssh-registry.start
     local -a hosts=(${=YUPPSSH_REGISTRIES})
     (( $#hosts )) || return 1
     if [[ $port != <1-65535> ]]; then
@@ -943,11 +955,14 @@ function _zc_yuppssh_registry() {
         return 1
     fi
     _zc_yuppssh_registry_ca $base $hosts || {
-        print -u2 "$name: could not make the registry cache's certificate; registry cache off"
+        print -u2 "$name: could not make or secure the registry cache's certificate; registry cache off"
         return 1
     }
     cert_new=$REPLY
-    _zc_yuppssh_registry_creds $name $dir $hosts || return 1
+    _zc_yuppssh_registry_creds $name $dir $hosts || {
+        print -u2 "$name: could not set up the registry cache's credentials file in $dir; registry cache off"
+        return 1
+    }
     creds_new=$REPLY
     local conf old=
     conf=$(_zc_yuppssh_registry_config $dir $port $hosts) || {
@@ -958,7 +973,7 @@ function _zc_yuppssh_registry() {
     zmodload -F zsh/files b:zf_mkdir b:zf_rm
     # A pid in the file that is not our zot (the pid was reused) is neither
     # reused nor killed.
-    if pid=$(_zc_yuppssh_pid $pidfile) && _zc_yuppssh_is_zot $pid $dir/zot.json; then
+    if pid=$(_zc_yuppssh_pid $pidfile) && _zc_yuppssh_is_zot $pid $dir/zot.json $startfile; then
         if [[ $cert_new == 0 && $creds_new == 0 && $old == $conf ]]; then
             REPLY=$port
             return 0
@@ -971,17 +986,18 @@ function _zc_yuppssh_registry() {
             zselect -t 10
         done
     fi
-    zf_rm -f -- $pidfile $portfile
+    zf_rm -f -- $pidfile $portfile $startfile
     zf_mkdir -p -- $dir/zot || return 1
     print -r -- $conf >| $dir/zot.json || return 1
     command zot serve $dir/zot.json </dev/null >/dev/null 2>&1 &!
     pid=$!
     print -r -- $pid >| $pidfile
     print -r -- $port >| $portfile
+    print -r -- $(_zc_yuppssh_starttime $pid) >| $startfile
     zmodload zsh/zselect
     zselect -t 30
     if ! kill -0 $pid 2>/dev/null; then
-        zf_rm -f -- $pidfile $portfile
+        zf_rm -f -- $pidfile $portfile $startfile
         print -u2 "$name: the registry cache's zot failed to listen on 127.0.0.1:$port (port in use? see $dir/zot.log; YUPPSSH_REGISTRY_PORT moves it); registry cache off"
         return 1
     fi

@@ -51,7 +51,11 @@ _yp_absent='yuppssh-proxy: absent'
 _yp_hosts=${YUPPSSH_HOSTS_FILE:-/etc/hosts}
 _yp_certs=${YUPPSSH_DOCKER_CERTS:-/etc/docker/certs.d}
 _yp_regpid=${YUPPSSH_REGISTRY_PIDFILE:-/run/yuppssh-proxy-registry.pid}
-_yp_owner=${YUPPSSH_OWNER_FILE:-/run/yuppssh-proxy.state}
+_yp_owner=${YUPPSSH_OWNER_FILE:-/etc/docker/yuppssh-proxy/journal}
+_yp_lockf=${YUPPSSH_LOCK:-/run/yuppssh-proxy.lock}
+_yp_lockl=$_yp_lockf.link
+_yp_locked=
+_yp_made_jdir=
 _yp_docker_on=0
 if command -v docker >/dev/null 2>&1; then
     # _yp_json_put SRC: replace daemon.json with SRC (mode and owner kept from
@@ -75,15 +79,76 @@ if command -v docker >/dev/null 2>&1; then
     }
     # The private registry cache: dockerd trusts the CA for each name, /etc/hosts
     # sends the names to 127.0.0.1, and socat takes port 443 there to the
-    # cache's forwarded port. Everything this host has is in one record file,
-    # $_yp_owner: its first line names the session that set docker up (bash
-    # pid, that pid's start time, the session dir), the others record each
-    # change BEFORE it is made. Undoing reads them, so it is also safe for a
-    # setup that stopped half way and for one a dropped session left. Only the
-    # owner undoes; another live session's setup is never touched.
+    # cache's forwarded port. Everything this host has is in one journal,
+    # $_yp_owner, on persistent storage next to the files it covers (a reboot
+    # leaves them, so it must keep the journal): its first line names the
+    # session that set docker up (bash pid, that pid's start time, the session
+    # dir), then the boot id; the other lines record each change BEFORE it is
+    # made. Undoing reads them, so it is also safe for a setup that stopped
+    # half way and for one a dropped session or a reboot left. Only the owner
+    # undoes; another live session's setup is never touched. The journal goes
+    # last: after the undo and after docker restarted without the changes
+    # (`restart` stays recorded until then). One lock serializes all of it.
     _yp_start() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+    _yp_boot() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+    # _yp_alive PID START: that very process is running (pid reuse has another start time).
+    _yp_alive() {
+        case $1 in '' | *[!0-9]*) return 1 ;; esac
+        [ -n "$2" ] && [ "$(_yp_start "$1")" = "$2" ]
+    }
+    # _yp_lock: take the host-wide lock (1: busy after YUPPSSH_LOCK_WAIT, 5 s). With flock,
+    # a file lock that goes with the shell; without (BusyBox), a symlink
+    # whose target is the holder's "pid:start" (made in one atomic step), broken
+    # only when that holder is dead.
+    _yp_lock() {
+        local waited=0 max=${YUPPSSH_LOCK_WAIT:-5} holder took me
+        [ -n "$_yp_locked" ] && return 0
+        me="$$:$(_yp_start $$)"
+        if command -v flock >/dev/null 2>&1; then
+            [ -e "$_yp_lockf" ] || sudo sh -c ': >>"$1"; chmod 666 "$1"' sh "$_yp_lockf" 2>/dev/null
+            { exec 9>>"$_yp_lockf"; } 2>/dev/null || { echo "yuppssh-proxy: cannot open the lock $_yp_lockf" >&2; return 1; }
+            if ! flock -w "$max" 9; then
+                exec 9>&-
+                echo "yuppssh-proxy: another session is changing docker's setup (lock $_yp_lockf); try again in a moment" >&2
+                return 1
+            fi
+            _yp_locked=flock
+            return 0
+        fi
+        while :; do
+            if sudo ln -s "$me" "$_yp_lockl" 2>/dev/null; then _yp_locked=link; return 0; fi
+            holder=$(readlink "$_yp_lockl" 2>/dev/null)
+            if [ "$holder" = "$me" ]; then _yp_locked=link; return 0; fi
+            if [ -n "$holder" ] && ! _yp_alive "${holder%%:*}" "${holder#*:}"; then
+                # Move it away in one step, and put it back if it was not the dead one we saw.
+                if sudo mv "$_yp_lockl" "$_yp_lockl.old.$$" 2>/dev/null; then
+                    took=$(readlink "$_yp_lockl.old.$$" 2>/dev/null)
+                    if [ "$took" = "$holder" ]; then
+                        sudo rm -f "$_yp_lockl.old.$$"
+                    else
+                        sudo mv -n "$_yp_lockl.old.$$" "$_yp_lockl" 2>/dev/null || sudo rm -f "$_yp_lockl.old.$$"
+                    fi
+                fi
+                continue
+            fi
+            if [ "$waited" -ge "$max" ]; then
+                echo "yuppssh-proxy: another session is changing docker's setup (lock $_yp_lockl, held by ${holder:-?}); try again in a moment" >&2
+                return 1
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+    }
+    _yp_unlock() {
+        case $_yp_locked in
+            flock) exec 9>&- ;;
+            link) [ "$(readlink "$_yp_lockl" 2>/dev/null)" = "$$:$(_yp_start $$)" ] && sudo rm -f "$_yp_lockl" ;;
+        esac
+        _yp_locked=
+        return 0
+    }
     _yp_rec() { printf '%s\n' "$1" | sudo tee -a "$_yp_owner" >/dev/null; }
-    # _yp_owner_read: the record's owner into _o_pid, _o_start, _o_dir (1: no record file).
+    # _yp_owner_read: the journal's owner into _o_pid, _o_start, _o_dir, _o_boot (1: no journal).
     _yp_owner_read() {
         local line
         sudo test -e "$_yp_owner" || return 1
@@ -92,28 +157,41 @@ if command -v docker >/dev/null 2>&1; then
         read -r _ _o_pid _o_start _o_dir <<EOT
 $line
 EOT
+        _o_boot=$(sudo sed -n 's/^boot //p' "$_yp_owner" 2>/dev/null | head -n1)
         return 0
     }
     _yp_owner_alive() {
-        case $_o_pid in '' | *[!0-9]*) return 1 ;; esac
-        [ -n "$_o_start" ] && [ "$(_yp_start "$_o_pid")" = "$_o_start" ] && [ -d "$_o_dir" ]
+        # After a reboot the pid and start time may be reused; the boot id is not.
+        [ -z "$_o_boot" ] || [ "$_o_boot" = "$(_yp_boot)" ] || return 1
+        _yp_alive "$_o_pid" "$_o_start" && [ -d "$_o_dir" ]
     }
     _yp_owner_is_me() { [ "$_o_pid" = "$$" ] && [ "$_o_dir" = "$_yp_dir" ]; }
-    # _yp_relay_is PID PORT: PID is our socat relay for PORT (the whole command line).
+    # _yp_pending: docker still has to restart without our changes.
+    _yp_pending() {
+        local last
+        last=$(sudo grep -E '^restart(ed)? ' "$_yp_owner" 2>/dev/null | tail -n1)
+        [ "${last%% *}" = restart ]
+    }
+    _yp_restart_docker() { sudo systemctl daemon-reload && sudo systemctl restart docker; }
+    _yp_journal_drop() {
+        sudo rm -f "$_yp_owner" || return 1
+        if [ -n "$_yp_made_jdir" ]; then sudo rmdir "${_yp_owner%/*}" 2>/dev/null; _yp_made_jdir=; fi
+        return 0
+    }
+    # _yp_relay_is PID START PORT: that process is our socat relay for PORT (the whole command line).
     _yp_relay_is() {
         local cl
-        [ -n "$1" ] || return 1
+        _yp_alive "$1" "$2" || return 1
         cl=$(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null) || return 1
-        case $cl in *"socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:$2 ") return 0 ;; esac
+        case $cl in *"socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:$3 ") return 0 ;; esac
         return 1
     }
-    # _yp_args KIND: the records of KIND, one argument per line.
+    # _yp_args KIND: the journal's records of KIND, one argument per line.
     _yp_args() { sudo sed -n "s/^$1 //p" "$_yp_owner" 2>/dev/null; }
-    # _yp_undo [reg]: undo what the records list: only the registry parts with
-    # reg (the record stays), else everything and the record too. 1: something
-    # stayed; run it again.
+    # _yp_undo [reg]: undo what the journal lists: only the registry parts with
+    # reg, else everything (the journal stays). 1: something stayed; run it again.
     _yp_undo() {
-        local f pid port line rc=0 last tmp size
+        local f pid start port line rc=0 last tmp size
         _yp_undid_dropin=0
         if [ "$1" != reg ] && [ -n "$(_yp_args dropin)" ]; then
             _yp_undid_dropin=1
@@ -121,8 +199,10 @@ EOT
         fi
         port=$(_yp_args relay | tail -n1)
         if [ -n "$port" ] && [ -e "$_yp_regpid" ]; then
-            pid=$(sudo cat "$_yp_regpid" 2>/dev/null)
-            _yp_relay_is "$pid" "$port" && sudo kill "$pid" 2>/dev/null
+            line=$(sudo cat "$_yp_regpid" 2>/dev/null)
+            pid=${line%% *}
+            case $line in *" "*) start=${line#* } ;; *) start= ;; esac
+            _yp_relay_is "$pid" "$start" "$port" && sudo kill "$pid" 2>/dev/null
             sudo rm -f "$_yp_regpid" || rc=1
         fi
         line=$(_yp_args hostsline | tail -n1)
@@ -148,7 +228,6 @@ EOT
         for f in $(_yp_args certdir) $(_yp_args certsroot); do
             [ -d "$f" ] && { sudo rmdir "$f" 2>/dev/null || :; }
         done
-        [ "$1" = reg ] || { [ "$rc" = 0 ] && sudo rm -f "$_yp_owner" || rc=1; }
         return $rc
     }
     # _yp_reg_skip WHY: say why there is no registry cache, undo what was done for it.
@@ -160,7 +239,7 @@ EOT
     # _yp_reg_up: set the registry cache up. 1: not set up (said why, nothing
     # left); 2: not wanted here.
     _yp_reg_up() {
-        local h d line tmp nl=0 pid
+        local h d line tmp nl=0 pid start
         [ -n "$_yp_registries" ] && [ -n "$_yp_reg_port" ] || return 2
         command -v socat >/dev/null 2>&1 || { _yp_reg_skip "needs socat on this host"; return 1; }
         [ -r "$_yp_dir/registry-ca.crt" ] || { _yp_reg_skip "no CA in the session"; return 1; }
@@ -175,7 +254,8 @@ EOT
             { _yp_rec "certfile $d/yuppssh-proxy.crt" && sudo cp "$_yp_dir/registry-ca.crt" "$d/yuppssh-proxy.crt"; } ||
                 { _yp_reg_skip "could not write the CA to $d"; return 1; }
         done
-        line="127.0.0.1 $_yp_registries # yuppssh-proxy"
+        # Unique per session: an identical mapping that was there before stays.
+        line="127.0.0.1 $_yp_registries # yuppssh-proxy ${_yp_dir##*/}"
         [ -s "$_yp_hosts" ] && [ -n "$(tail -c1 "$_yp_hosts")" ] && nl=1
         tmp=$_yp_hosts.yuppssh-new
         if ! { _yp_rec "hostsline $line" && { [ "$nl" = 0 ] || _yp_rec "hostsnl 1"; } &&
@@ -185,18 +265,28 @@ EOT
             _yp_reg_skip "could not add the names to $_yp_hosts"
             return 1
         fi
-        # The relay's pid is written by the root shell that starts it; if that
-        # fails the relay is killed there.
+        # The relay's "pid start" is written by the root shell that starts it;
+        # if that fails the relay is killed there.
         _yp_rec "relay $_yp_reg_port" || { _yp_reg_skip "could not record the relay"; return 1; }
         sudo sh -c 'socat TCP-LISTEN:443,bind=127.0.0.1,reuseaddr,fork TCP:127.0.0.1:"$1" </dev/null >/dev/null 2>&1 &
 p=$!
-echo "$p" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_regpid"
+s=$(sed "s/.*) //" "/proc/$p/stat" 2>/dev/null | cut -d" " -f20)
+echo "$p $s" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_regpid" 9>&-
         sleep 1
-        pid=$(sudo cat "$_yp_regpid" 2>/dev/null)
-        _yp_relay_is "$pid" "$_yp_reg_port" || { _yp_reg_skip "socat could not listen on 127.0.0.1:443 (in use?)"; return 1; }
+        line=$(sudo cat "$_yp_regpid" 2>/dev/null)
+        pid=${line%% *}
+        case $line in *" "*) start=${line#* } ;; *) start= ;; esac
+        _yp_relay_is "$pid" "$start" "$_yp_reg_port" || { _yp_reg_skip "socat could not listen on 127.0.0.1:443 (in use?)"; return 1; }
         return 0
     }
     docker-proxy-on() {
+        _yp_lock || return 1
+        _yp_on_locked
+        local rc=$?
+        _yp_unlock
+        return $rc
+    }
+    _yp_on_locked() {
         local stale=0 regs=0 noproxy=localhost,127.0.0.1
         _yp_undid_dropin=0
         if _yp_owner_read; then
@@ -204,8 +294,9 @@ echo "$p" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_
                 echo "docker-proxy-on: another yuppssh-proxy session ($_o_dir, pid $_o_pid) has the docker daemon set up; run docker-proxy-off there first" >&2
                 return 1
             fi
-            # Ours from before, or a session that ended without undoing it.
-            _yp_undo || { echo "docker-proxy-on: left as it was" >&2; return 1; }
+            # Ours from before, or a session that ended without undoing it (or a reboot).
+            _yp_pending && stale=1
+            _yp_undo && _yp_journal_drop || { echo "docker-proxy-on: left as it was" >&2; return 1; }
             [ "$_yp_undid_dropin" = 1 ] && stale=1
         fi
         # An older version's backup here is from a session that ended without
@@ -215,36 +306,51 @@ echo "$p" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_
             sudo rm -f "$_yp_dropin"
             stale=1
         fi
-        printf 'owner %s %s %s\n' "$$" "$(_yp_start "$$")" "$_yp_dir" |
-            sudo sh -c 'set -C; cat >"$1"' sh "$_yp_owner" 2>/dev/null || {
+        if [ ! -d "${_yp_owner%/*}" ]; then
+            sudo mkdir -p "${_yp_owner%/*}" && _yp_made_jdir=1 || { echo "docker-proxy-on: cannot create ${_yp_owner%/*}; left as it was" >&2; return 1; }
+        fi
+        {
+            printf 'owner %s %s %s\nboot %s\n' "$$" "$(_yp_start "$$")" "$_yp_dir" "$(_yp_boot)"
+            [ "$stale" = 1 ] && printf 'restart 1\n'
+        } | sudo sh -c 'set -C; cat >"$1"' sh "$_yp_owner" 2>/dev/null || {
             echo "docker-proxy-on: another session has just set docker up; left as it was" >&2
             return 1
         }
-        # From here a failure, or the shell's exit, undoes what the record lists.
+        # From here a failure, or the shell's exit, undoes what the journal lists.
         _yp_docker_on=1
         if _yp_reg_up; then
             regs=1 noproxy=$noproxy,${_yp_registries// /,}
         fi
-        if ! { _yp_rec "dropin 1" && sudo mkdir -p "${_yp_dropin%/*}" &&
+        if ! { _yp_rec "dropin 1" && _yp_rec "restart 1" && sudo mkdir -p "${_yp_dropin%/*}" &&
             printf '[Service]\nEnvironment="HTTP_PROXY=%s" "HTTPS_PROXY=%s" "NO_PROXY=%s"\n' \
                 "$_yp_url" "$_yp_url" "$noproxy" | sudo tee "$_yp_dropin" >/dev/null &&
-            sudo systemctl daemon-reload && sudo systemctl restart docker; }; then
-            # Back to how it was; if even that fails, exit tries again.
+            _yp_restart_docker; }; then
+            # Back to how it was; if even that fails, the journal stays (exit,
+            # docker-proxy-off or the next docker-proxy-on go on from it).
             _yp_undo || { echo "docker-proxy-on: docker did not restart with the proxy, and its files could not be put back" >&2; return 1; }
-            _yp_docker_on=0
-            sudo systemctl daemon-reload && sudo systemctl restart docker || {
-                echo "docker-proxy-on: docker did not restart, also with its config back as it was" >&2
-                return 1
-            }
-            echo "docker-proxy-on: docker did not restart with the proxy; its config is back as it was" >&2
+            _yp_rec "restart 1"
+            if _yp_restart_docker && _yp_journal_drop; then
+                _yp_docker_on=0
+                echo "docker-proxy-on: docker did not restart with the proxy; its config is back as it was" >&2
+            else
+                echo "docker-proxy-on: docker did not restart, also with its config back as it was; docker-proxy-off tries again" >&2
+            fi
             return 1
         fi
+        _yp_rec "restarted 1"
         printf '\033[1;33m[yuppssh-proxy]\033[0m docker pulls now use the proxy; docker-proxy-off (or exit) undoes it\n'
         [ "$regs" = 1 ] && printf '  registry cache: %s pull from the cache on @ORIGIN@ (names point at 127.0.0.1 until docker-proxy-off)\n' "$_yp_registries"
         printf '  private registry login (this session only): %s\n' \
             "printf '%s' \"\$TOKEN\" | docker login <registry>.azurecr.io -u <token-name> --password-stdin"
     }
     docker-proxy-off() {
+        _yp_lock || return 1
+        _yp_off_locked
+        local rc=$?
+        _yp_unlock
+        return $rc
+    }
+    _yp_off_locked() {
         local owned=0
         if _yp_owner_read; then
             owned=1
@@ -259,7 +365,7 @@ echo "$p" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_
         # Nothing restarts until everything is undone: docker would come up
         # with half of it, or not at all. On a failure exit tries again.
         if [ "$owned" = 1 ]; then
-            _yp_undo || { echo "docker-proxy-off: could not undo everything; docker left running as it is" >&2; return 1; }
+            _yp_undo && _yp_rec "restart 1" || { echo "docker-proxy-off: could not undo everything; docker left running as it is" >&2; return 1; }
         elif ! sudo rm -f "$_yp_dropin"; then
             echo "docker-proxy-off: could not remove $_yp_dropin" >&2
             return 1
@@ -269,7 +375,11 @@ echo "$p" >"$2" || { kill "$p" 2>/dev/null; exit 1; }' sh "$_yp_reg_port" "$_yp_
             echo "docker-proxy-off: could not put back $_yp_json; docker left running as it is" >&2
             return 1
         fi
-        sudo systemctl daemon-reload && sudo systemctl restart docker || return
+        _yp_restart_docker || { echo "docker-proxy-off: docker did not restart; docker-proxy-off (or exit) tries again" >&2; return 1; }
+        if [ "$owned" = 1 ] && ! _yp_journal_drop; then
+            echo "docker-proxy-off: could not remove $_yp_owner" >&2
+            return 1
+        fi
         _yp_docker_on=0
         printf '\033[1;33m[yuppssh-proxy]\033[0m docker daemon proxy removed\n'
     }
