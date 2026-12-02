@@ -3229,6 +3229,8 @@ test_cache_status_when_down() {
   local out=$(YUPPSSH_REGISTRIES=a.example.io YUPPSSH_GIT_MIRRORS='git@g.example:' yuppssh-cache 2>&1)
   [[ $out == *"registry cache: down, 127.0.0.1:5443, for a.example.io, -"* ]] || fail "registry: $out"
   [[ $out == *"git cache: down, 127.0.0.1:5052, for git@g.example:, -"* ]] || fail "git: $out"
+  out=$(YUPPSSH_GIT_MIRRORS='git@g.example: https://g.example/' yuppssh-cache 2>&1)
+  [[ $out == *"git cache: down, 127.0.0.1:5052, for git@g.example:, https://g.example/, -"* ]] || fail "two prefixes: $out"
 }
 
 # Push a two-platform image index to the plain-http upstream zot at PORT as

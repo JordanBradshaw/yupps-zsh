@@ -2141,7 +2141,7 @@ function _zc_yuppssh_cache_status() {
         { port=$(<$REPLY/yuppssh-git-cache.port); token=$(<$REPLY/yuppssh-git-cache.token) } 2>/dev/null
         _zc_yuppssh_gitcache_healthy $port $pid $token && state=up
     fi
-    print -r -- "git cache: $state, 127.0.0.1:$port${mirrors:+, for ${(j:, :)${(f)"$(_zc_yuppssh_cache_redact ${(j:\n:)mirrors})"}}}, $(_zc_yuppssh_cache_dir_size $base/git)"
+    print -r -- "git cache: $state, 127.0.0.1:$port${mirrors:+, for ${(j:, :)${(f)"$(_zc_yuppssh_cache_redact ${(pj:\n:)mirrors})"}}}, $(_zc_yuppssh_cache_dir_size $base/git)"
     local -a repos=($base/git/*/**/*.git(/N))
     local t
     for d in $repos; do
