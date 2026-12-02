@@ -2919,6 +2919,101 @@ test_gitcache_end_to_end_clone_via_cache_push_to_origin() {
   assert_eq "$(git -C $up/app.git log --format=%s -1 main)" two "push reached the original"
 }
 
+listening() { python3 -c 'import socket,sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 2)' $1 2>/dev/null }
+
+test_gitcache_concurrent_launches_leave_one_working_cache() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port) i
+  export YUPPSSH_GIT_PORT=$port YUPPSSH_GIT_MIRRORS=file:///srv/up/
+  for i in 1 2 3; do
+    ( _zc_yuppssh_gitcache n 2>/dev/null; print -r -- $? >| $SANDBOX/rc.$i ) &
+  done
+  wait
+  for i in 1 2 3; do assert_eq "$(<$SANDBOX/rc.$i)" 0 "launch $i status"; done
+  local pid=$(<$SANDBOX/yuppssh-git-cache.pid 2>/dev/null)
+  local n=$(/usr/bin/pgrep -fc -- "zc-git-cache .*--port $port ")
+  [[ -n $pid ]] && kill -0 $pid 2>/dev/null || { /usr/bin/pkill -f -- "zc-git-cache .*--port $port "; fail "pidfile ($pid) names no live process" }
+  local up=0; listening $port && up=1
+  /usr/bin/pkill -f -- "zc-git-cache .*--port $port "
+  assert_eq $n 1 "caches running"
+  assert_eq $up 1 "published cache listens"
+}
+
+test_gitcache_live_but_not_listening_is_restarted() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  local port=$(free_port) fake=$SANDBOX/zc-git-cache
+  print -r -- $'import time\ntime.sleep(30)' >| $fake
+  python3 $fake &!
+  local other=$!
+  /bin/sleep 0.3
+  print -r -- $other >| $SANDBOX/yuppssh-git-cache.pid
+  print -r -- $port >| $SANDBOX/yuppssh-git-cache.port
+  print -r -- $(_zc_yuppssh_starttime $other) >| $SANDBOX/yuppssh-git-cache.start
+  /bin/mkdir -p $XDG_DATA_HOME/yuppssh
+  print -r -- 'file:///srv/up/' >| $XDG_DATA_HOME/yuppssh/git-cache.mirrors
+  export YUPPSSH_GIT_PORT=$port
+  YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n 2>/dev/null || { kill $other; fail "start" }
+  local up=0; listening $port && up=1
+  kill $other 2>/dev/null; kill_gitcache
+  assert_eq $up 1 "a cache that does not answer was reused"
+}
+
+test_gitcache_runs_in_its_own_session() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  export YUPPSSH_GIT_PORT=$(free_port)
+  YUPPSSH_GIT_MIRRORS='file:///srv/up/' _zc_yuppssh_gitcache n || fail "start"
+  local pid=$(<$SANDBOX/yuppssh-git-cache.pid) st
+  st=$(</proc/$pid/stat); st=(${(s: :)${st##*) }})
+  kill_gitcache
+  assert_eq $st[4] $pid "session id is the server's own pid"
+}
+
+test_gitcache_leading_zero_count_in_bashrc() {
+  load_conf --no-stubs
+  stub_git_proxy_shell
+  mkdir -p $SANDBOX/remote
+  print -r -- 'export GIT_CONFIG_COUNT=08' >| $SANDBOX/remote/.bashrc
+  export YUPPSSH_GIT_MIRRORS='git@git.example.com:'
+  local out=$(print -l 'env | grep "^GIT_CONFIG_COUNT="' exit | yuppssh-proxy-shell -p 4000 box 2>&1)
+  [[ $out == *"GIT_CONFIG_COUNT=12"* ]] || fail "count: $out"
+  [[ $out != *"value too great"* && $out != *"syntax error"* ]] || fail "bash error: $out"
+}
+
+test_gitcache_push_with_explicit_pushurl_goes_to_origin() {
+  load_conf --no-stubs
+  stub_git_cache_tools
+  /bin/ln -sf $(path=(/usr/bin /bin); whence -p git) $STUB_BIN/git
+  local up=$SANDBOX/up port=$(free_port)
+  while (( port > 65000 )); do port=$(free_port); done
+  /bin/mkdir -p $up $SANDBOX/work
+  git init -q --bare -b main $up/app.git
+  git -C $SANDBOX/work init -q -b main app
+  print one >| $SANDBOX/work/app/f
+  git -C $SANDBOX/work/app add f
+  git -C $SANDBOX/work/app commit -qm one
+  git -C $SANDBOX/work/app push -q $up/app.git main
+  export YUPPSSH_GIT_PORT=$(( port + 2 )) YUPPSSH_GIT_MIRRORS=file://$up/
+  local out=$(print -l "cd $SANDBOX && git clone -q file://$up/app.git c" \
+    'git -C c config remote.origin.pushurl file://'$up'/app.git' \
+    'echo a > c/a; git -C c add a; git -C c commit -qm explicit' \
+    'git -C c push -q origin main && echo PUSH1' \
+    'echo b > c/b; git -C c add b; git -C c commit -qm second' \
+    'git -c push.default=simple -C c push -q origin main && echo PUSH2' \
+    'git -C c config --unset remote.origin.pushurl; echo c > c/c; git -C c add c; git -C c commit -qm implicit' \
+    'git -C c push -q origin main && echo PUSH3' \
+    'git -C c fetch -q && echo FETCHED' \
+    'echo "BASE=${YUPPSSH_GIT_CONFIG_BASE-unset} N=$GIT_CONFIG_COUNT"' \
+    exit | yuppssh-proxy-shell -p $port box 2>&1)
+  kill_gitcache
+  [[ $out == *PUSH1* && $out == *PUSH2* && $out == *PUSH3* ]] || fail "pushes: $out"
+  [[ $out == *FETCHED* ]] || fail "fetch: $out"
+  [[ $out == *"BASE=0 N=2"* ]] || fail "wrapper left the shell's config changed: $out"
+  assert_eq "$(git -C $up/app.git log --format=%s -1 main)" implicit "push reached the original"
+}
+
 test_help_mentions_git_and_registry_variables() {
   load_conf --no-stubs
   local out=$(yuppssh-proxy-shell --help)

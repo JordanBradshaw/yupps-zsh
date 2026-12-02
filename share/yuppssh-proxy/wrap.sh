@@ -40,6 +40,27 @@ if [ -t 2 ]; then
     c=$(printf '\033[1;33m') n=$(printf '\033[0m')
 fi
 printf '%s[yuppssh-proxy]%s %s via %s\n' "$c" "$n" "$tool" "$note" >&2
+# git push: without the cache's insteadOf entries, so a push URL set by hand
+# (remote.NAME.pushurl) that matches a cached prefix is not sent to the cache.
+if [ "$tool" = git ] && [ -n "${YUPPSSH_GIT_CONFIG_BASE:-}" ]; then
+    sub= skip=
+    for a in "$@"; do
+        if [ -n "$skip" ]; then skip=; continue; fi
+        case $a in
+            -C | -c | --git-dir | --work-tree | --namespace | --config-env | --super-prefix) skip=1 ;;
+            -*) ;;
+            *) sub=$a; break ;;
+        esac
+    done
+    if [ "$sub" = push ]; then
+        if [ "$YUPPSSH_GIT_CONFIG_BASE" = 0 ]; then
+            unset GIT_CONFIG_COUNT
+        else
+            GIT_CONFIG_COUNT=$YUPPSSH_GIT_CONFIG_BASE
+            export GIT_CONFIG_COUNT
+        fi
+    fi
+fi
 # A shipped tool is the sibling tools/bin/TOOL, whatever PATH sudo left.
 shipped=${dir%/bin}/tools/bin/$tool
 if [ -x "$shipped" ]; then

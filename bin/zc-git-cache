@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """zc-git-cache [--port N] [--root DIR] [--log FILE] [PREFIX...]
+zc-git-cache [--detach] [--ready FILE] ...
 zc-git-cache --map URL [PREFIX...]
 zc-git-cache --keys [PREFIX...]
 
@@ -17,6 +18,8 @@ http://127.0.0.1:PORT/KEY/PATH[.git] maps to the first prefix of that host
 
 --map URL prints key=, path= and upstream= for an original URL.
 --keys prints "KEY PREFIX" for each prefix (exit 1 if one has no host).
+--detach starts a new session (no controlling terminal for credential helpers);
+--ready FILE gets the "listening" line once the port is bound.
 --port 0 picks a free port; the server prints "listening 127.0.0.1:PORT".
 
 Environment: YUPPSSH_GIT_PORT (default 5052), YUPPSSH_GIT_CLONE_TIMEOUT (600),
@@ -490,6 +493,8 @@ def main():
     ap.add_argument("--log", default=os.path.join(data, "yuppssh", "git-cache.log"))
     ap.add_argument("--map")
     ap.add_argument("--keys", action="store_true")
+    ap.add_argument("--detach", action="store_true")
+    ap.add_argument("--ready")
     ap.add_argument("-h", "--help", action="store_true")
     ap.add_argument("prefixes", nargs="*")
     args = ap.parse_args()
@@ -519,10 +524,20 @@ def main():
     args.root = os.path.abspath(args.root)
     os.makedirs(args.root, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.log)), exist_ok=True)
+    if args.detach:
+        try:
+            os.setsid()
+        except OSError:
+            pass
     cache = Cache(args.root, mirrors, open(args.log, "a", buffering=1))
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(cache))
     server.daemon_threads = True
-    print("listening 127.0.0.1:%d" % server.server_address[1], flush=True)
+    line = "listening 127.0.0.1:%d" % server.server_address[1]
+    print(line, flush=True)
+    if args.ready:
+        with open(args.ready + ".tmp", "w") as f:
+            f.write(line + "\n")
+        os.rename(args.ready + ".tmp", args.ready)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

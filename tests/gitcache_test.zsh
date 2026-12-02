@@ -415,4 +415,18 @@ test_malformed_request_line() {
   return 0
 }
 
+test_ready_file_and_detach() {
+  setup_upstream
+  local ready=$SANDBOX/ready i
+  python3 $CACHE_BIN --port 0 --detach --ready $ready --root $SANDBOX/data/yuppssh/git \
+    --log $SANDBOX/data/git-cache.log $PREFIX >/dev/null 2>&1 &!
+  local pid=$!
+  for i in {1..100}; do [[ -s $ready ]] && break; sleep 0.1; done
+  local line=$(<$ready) st
+  st=$(</proc/$pid/stat); st=(${(s: :)${st##*) }})
+  kill $pid
+  [[ $line == "listening 127.0.0.1:"<1-> ]] || fail "ready file: [$line]"
+  assert_eq $st[4] $pid "own session"
+}
+
 run_all

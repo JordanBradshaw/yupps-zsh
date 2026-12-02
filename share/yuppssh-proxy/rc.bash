@@ -27,7 +27,13 @@ _yp_git_prefixes=
 case $_yp_git_port in *@*) _yp_git_port= _yp_git_mirrors= ;; esac
 if [ -n "$_yp_git_mirrors" ] && [ -n "$_yp_git_port" ]; then
     _yp_n=${GIT_CONFIG_COUNT:-0}
+    # An invalid count (git would refuse it) counts as 0; leading zeros are
+    # not octal.
     case $_yp_n in '' | *[!0-9]*) _yp_n=0 ;; esac
+    _yp_n=$((10#$_yp_n))
+    # The wrapper for git push drops the entries added here (a push URL set
+    # by hand would be rewritten to the read-only cache).
+    export YUPPSSH_GIT_CONFIG_BASE=$_yp_n
     for _yp_m in $_yp_git_mirrors; do
         _yp_k=${_yp_m%%=*} _yp_p=${_yp_m#*=}
         export "GIT_CONFIG_KEY_$_yp_n=url.http://127.0.0.1:$_yp_git_port/$_yp_k/.insteadOf" "GIT_CONFIG_VALUE_$_yp_n=$_yp_p"
