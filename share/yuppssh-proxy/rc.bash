@@ -99,7 +99,8 @@ if command -v docker >/dev/null 2>&1; then
     # YUPPSSH_LOCK_WAIT seconds, 5 by default; BusyBox's flock has no -w).
     # It goes with the shell. 1: no flock, or busy (the journal names the holder).
     _yp_lock() {
-        local n=0 max=${YUPPSSH_LOCK_WAIT:-5}
+        local n=0 max=${YUPPSSH_LOCK_WAIT:-5} line
+        case $max in '' | *[!0-9]*) max=5 ;; esac
         [ -n "$_yp_locked" ] && return 0
         if ! command -v flock >/dev/null 2>&1; then
             echo "yuppssh-proxy: no flock on this host, so docker's setup cannot be changed safely; docker is left as it is" >&2
@@ -110,7 +111,12 @@ if command -v docker >/dev/null 2>&1; then
         while ! flock -n 9; do
             if [ "$n" -ge "$max" ]; then
                 exec 9>&-
-                _yp_owner_read 2>/dev/null
+                # Diagnostic only: never prompt for a password here.
+                _o_dir= _o_pid=
+                line=$(sudo -n head -n1 "$_yp_owner" 2>/dev/null) &&
+                    read -r _ _o_pid _ _o_dir <<EOT
+$line
+EOT
                 echo "yuppssh-proxy: another session${_o_dir:+ ($_o_dir, pid $_o_pid)} is changing docker's setup (lock $_yp_lockf); try again in a moment" >&2
                 return 1
             fi

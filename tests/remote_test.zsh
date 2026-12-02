@@ -737,7 +737,8 @@ case "$last" in *"uname -m"*) if [ -e '$SANDBOX'/probe-fails ]; then exit 255; f
   [ -e '$SANDBOX'/ssh-skip ] && printf "arch x86_64\nmissing\nexec yes\ntar yes\ngzip yes\n" && exit 0 ;; esac
 [ -e '$SANDBOX'/ssh-skip ] && exit ${SSH_STATUS:-0}
 HOME='$SANDBOX'/remote /bin/sh -c "$last"'
-  stub_cmd sudo 'exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "$@"'
+  stub_cmd sudo '[ "$1" = -n ] && shift
+exec env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "$@"'
   local t
   for t in apt curl make; do
     stub_cmd $t "echo \"$t \$* https_proxy=\${https_proxy:-}\""
@@ -1341,7 +1342,7 @@ test_proxy_shell_without_login_time() {
   functions[yuppssh-proxy-shell]=${functions[yuppssh-proxy-shell]//'@NOW@'/@XX@}
   local out=$(print 'yuppssh-time; echo rc=$?' exit | yuppssh-proxy-shell box 2>&1)
   [[ $out == *"clock: not checked"* ]] || fail "banner: $out"
-  [[ $out != *"integer expression"* && $out != *"syntax error"* ]] || fail "bash errors: $out"
+  [[ $out != *"integer expected"* && $out != *"syntax error"* ]] || fail "bash errors: $out"
   [[ $out == *"yuppssh-time: "*"time is unknown here"*"rc=1"* ]] || fail "yuppssh-time: $out"
 }
 
@@ -2393,7 +2394,7 @@ test_registry_no_flock_refuses_the_docker_parts() {
   [[ ! -e $YUPPSSH_DOCKER_DROPIN && ! -e $SANDBOX/systemctl.log ]] || fail "touched docker"
 }
 
-test_registry_contention_waits_then_fails_naming_the_holder() {
+test_registry_contention_held_throughout_fails_after_the_wait_naming_the_holder() {
   [[ -x /usr/bin/flock ]] || { print -u2 "    (skipped: no flock)"; return 0 }
   load_conf --no-stubs
   stub_registry_host
@@ -2404,16 +2405,44 @@ test_registry_contention_waits_then_fails_naming_the_holder() {
   : >| $YUPPSSH_LOCK
   /usr/bin/flock $YUPPSSH_LOCK /bin/sleep 6 &!
   /bin/sleep 0.3
+  zmodload zsh/datetime
   local before=$(reg_state) t0=$EPOCHSECONDS
-  local out=$(cache_session docker-proxy-on docker-proxy-off)
+  local out=$(cache_session docker-proxy-on)
   kill $other 2>/dev/null
-  [[ $out == *rc1=1* && $out == *rc2=1* ]] || fail "status: $out"
+  [[ $out == *rc1=1* ]] || fail "status: $out"
+  (( EPOCHSECONDS - t0 >= 1 )) || fail "did not wait"
   [[ $out == *"another session ($SANDBOX, pid $other) is changing docker's setup"* ]] || fail "holder: $out"
   assert_eq "$(reg_state)" "$before" "state"
   /bin/sleep 5.5
-  rm -f $YUPPSSH_OWNER_FILE
-  out=$(cache_session docker-proxy-on docker-proxy-off)
-  [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "free (flock -n only): $out"
+}
+
+test_registry_contention_released_during_the_wait_succeeds() {
+  [[ -x /usr/bin/flock ]] || { print -u2 "    (skipped: no flock)"; return 0 }
+  load_conf --no-stubs
+  stub_registry_host
+  stub_busybox_flock
+  export YUPPSSH_LOCK_WAIT=5
+  : >| $YUPPSSH_LOCK
+  /usr/bin/flock $YUPPSSH_LOCK /bin/sleep 2 &!
+  /bin/sleep 0.3
+  local out=$(cache_session docker-proxy-on docker-proxy-off)
+  [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "waiting command did not get the lock: $out"
+}
+
+test_registry_lock_wait_must_be_an_integer() {
+  [[ -x /usr/bin/flock ]] || { print -u2 "    (skipped: no flock)"; return 0 }
+  load_conf --no-stubs
+  stub_registry_host
+  local w out
+  for w in 0.5 abc ''; do
+    export YUPPSSH_LOCK_WAIT=$w
+    : >| $YUPPSSH_LOCK
+    /usr/bin/flock $YUPPSSH_LOCK /bin/sleep 4 &!
+    /bin/sleep 0.1
+    out=$(cache_session docker-proxy-on docker-proxy-off)
+    [[ $out == *rc1=0* && $out == *rc2=0* ]] || fail "[$w]: $out"
+    [[ $out != *"integer expected"* && $out != *"syntax error"* ]] || fail "[$w] loop errors: $out"
+  done
 }
 
 test_registry_relay_does_not_hold_the_lock() {
