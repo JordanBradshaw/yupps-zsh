@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""zc-registry-prefetch --port N --cacert FILE --server NAME [--platform OS/ARCH[/VARIANT]] REPO[:TAG|@DIGEST]...
+zc-registry-prefetch --port N --cacert FILE --server NAME --list
+
+Pull images through the local TLS registry cache (zot on 127.0.0.1:N, whose
+certificate is for NAME) so its on-demand sync stores them: the manifest (an
+index fetches each platform's manifest), then the config and layer blobs, all
+read and dropped. --list prints "REPO TAG..." for each cached repository."""
+
+import argparse
+import http.client
+import json
+import socket
+import ssl
+import sys
+
+ACCEPT = ", ".join([
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+])
+INDEXES = ("application/vnd.oci.image.index.v1+json",
+           "application/vnd.docker.distribution.manifest.list.v2+json")
+
+
+class Client:
+    def __init__(self, port, cacert, server):
+        self.port, self.server = port, server
+        self.ctx = ssl.create_default_context(cafile=cacert)
+        self.conn = None
+
+    def get(self, path, headers=None, sink=None):
+        """GET path; returns (status, body or None when sink drains it)."""
+        for attempt in (0, 1):
+            try:
+                if self.conn is None:
+                    raw = socket.create_connection(("127.0.0.1", self.port), timeout=600)
+                    self.conn = http.client.HTTPSConnection(self.server, timeout=600)
+                    self.conn.sock = self.ctx.wrap_socket(raw, server_hostname=self.server)
+                self.conn.request("GET", path, headers=headers or {})
+                r = self.conn.getresponse()
+                if sink:
+                    while r.read(1 << 20):
+                        pass
+                    return r.status, None
+                return r.status, r.read()
+            except (http.client.HTTPException, OSError):
+                self.conn = None
+                if attempt:
+                    raise
+
+
+def blob(c, repo, desc, indent):
+    st, _ = c.get("/v2/%s/blobs/%s" % (repo, desc["digest"]), sink=True)
+    size = desc.get("size", 0)
+    print("%s%s %s (%.1f MB)" % (indent, "ok  " if st == 200 else "FAIL", desc["digest"][:19], size / 1e6))
+    return st == 200
+
+
+def manifest(c, repo, ref, platform, indent):
+    st, body = c.get("/v2/%s/manifests/%s" % (repo, ref), {"Accept": ACCEPT})
+    if st != 200:
+        print("%sFAIL manifest %s: HTTP %d" % (indent, ref[:19], st))
+        return False
+    m = json.loads(body)
+    ok = True
+    if m.get("mediaType") in INDEXES or "manifests" in m:
+        for d in m["manifests"]:
+            p = d.get("platform") or {}
+            name = "/".join(x for x in (p.get("os"), p.get("architecture"), p.get("variant")) if x)
+            if p.get("os") == "unknown" or p.get("architecture") == "unknown":
+                continue
+            if platform and not (name == platform or name.startswith(platform + "/")):
+                continue
+            print("%s%s %s" % (indent, name or "?", d["digest"][:19]))
+            ok &= manifest(c, repo, d["digest"], None, indent + "  ")
+        return ok
+    for d in [m["config"]] + m.get("layers", []):
+        ok &= blob(c, repo, d, indent)
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, required=True)
+    ap.add_argument("--cacert", required=True)
+    ap.add_argument("--server", required=True)
+    ap.add_argument("--platform")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("refs", nargs="*")
+    a = ap.parse_args()
+    c = Client(a.port, a.cacert, a.server)
+    if a.list:
+        st, body = c.get("/v2/_catalog?n=1000")
+        if st != 200:
+            sys.exit("catalog: HTTP %d" % st)
+        for repo in sorted(json.loads(body).get("repositories") or []):
+            st, body = c.get("/v2/%s/tags/list" % repo)
+            tags = (json.loads(body).get("tags") or []) if st == 200 else []
+            print(" ".join([repo] + sorted(tags)))
+        return
+    bad = 0
+    for ref in a.refs:
+        if "@" in ref:
+            repo, _, tag = ref.partition("@")
+        else:
+            repo, _, tag = ref.partition(":")
+            tag = tag or "latest"
+        print("%s:%s" % (repo, tag) if "@" not in ref else ref)
+        try:
+            ok = manifest(c, repo, tag, a.platform, "  ")
+        except (OSError, http.client.HTTPException, ValueError, KeyError) as e:
+            print("  FAIL %s" % e)
+            ok = False
+        bad += not ok
+    sys.exit(1 if bad else 0)
+
+
+main()

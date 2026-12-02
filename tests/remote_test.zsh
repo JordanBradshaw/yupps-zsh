@@ -3146,4 +3146,163 @@ test_help_mentions_git_and_registry_variables() {
   [[ $out == *YUPPSSH_GIT_MIRRORS* && $out == *YUPPSSH_GIT_PORT* && $out == *YUPPSSH_REGISTRIES* ]] || fail "help: $out"
 }
 
+# yuppssh-cache. Real git, python3, curl, zc-git-cache (a file:// upstream
+# with a relative submodule) and real zot for images.
+stub_cache_tools() {
+  stub_git_cache_tools
+  local t
+  for t in curl mktemp head rm du openssl jq wc basename dirname sed cat uname expr; do
+    /bin/ln -sf $(path=(/usr/bin /bin); whence -p $t) $STUB_BIN/$t
+  done
+  export DOCKER_CONFIG=$SANDBOX/docker
+  /bin/mkdir -p $DOCKER_CONFIG
+  rehash
+}
+
+test_cache_resolve_relative_submodule_urls() {
+  load_conf --no-stubs
+  assert_eq "$(_zc_yuppssh_cache_resolve git@h.example:grp/app.git ../lib.git)" "git@h.example:grp/lib.git" scp
+  assert_eq "$(_zc_yuppssh_cache_resolve git@h.example:grp/sub/app.git ../../x/y.git)" "git@h.example:grp/x/y.git" scp-up2
+  assert_eq "$(_zc_yuppssh_cache_resolve https://h.example/grp/app.git ./lib.git)" "https://h.example/grp/app.git/lib.git" https-dot
+  assert_eq "$(_zc_yuppssh_cache_resolve https://h.example/grp/app ../lib)" "https://h.example/grp/lib" https
+  assert_eq "$(_zc_yuppssh_cache_resolve file:///srv/up/app.git ../lib.git)" "file:///srv/up/lib.git" file
+  assert_eq "$(_zc_yuppssh_cache_resolve https://h.example/grp/app.git https://o.example/z.git)" "https://o.example/z.git" absolute
+}
+
+test_cache_git_mirrors_submodules_and_reports_unknown() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local up=$SANDBOX/up r
+  /bin/mkdir -p $up $SANDBOX/work
+  for r in lib app; do git init -q --bare -b main $up/$r.git; done
+  git -C $SANDBOX/work init -q -b main lib
+  print one >| $SANDBOX/work/lib/f
+  git -C $SANDBOX/work/lib add f
+  git -C $SANDBOX/work/lib commit -qm lib1
+  git -C $SANDBOX/work/lib push -q $up/lib.git main
+  git -C $SANDBOX/work init -q -b main app
+  print a >| $SANDBOX/work/app/a
+  git -C $SANDBOX/work/app add a
+  git -C $SANDBOX/work/app commit -qm app1
+  git -c protocol.file.allow=always -C $SANDBOX/work/app submodule -q add $up/lib.git lib
+  git -C $SANDBOX/work/app config -f .gitmodules submodule.lib.url ../lib.git
+  git -C $SANDBOX/work/app add -A
+  git -C $SANDBOX/work/app commit -qm sub
+  git -C $SANDBOX/work/app push -q $up/app.git main
+  export YUPPSSH_GIT_PORT=$(free_port) YUPPSSH_GIT_MIRRORS=file://$up/
+  local out rc
+  out=$(yuppssh-cache git file://$up/app.git 2>&1); rc=$?
+  assert_eq $rc 0 "rc: $out"
+  [[ $out == *"ok    file://$up/app.git"* && $out == *"ok    file://$up/lib.git"* ]] || { kill_gitcache; fail "out: $out" }
+  assert_eq "$(print -r -- $out | /usr/bin/grep -c '^ok ')" 2 "each once"
+  [[ -d $XDG_DATA_HOME/yuppssh/git/local/lib.git ]] || { kill_gitcache; fail "submodule not mirrored" }
+  # a repeat and a duplicate argument do not repeat work
+  out=$(yuppssh-cache git file://$up/app.git file://$up/app.git 2>&1)
+  assert_eq "$(print -r -- $out | /usr/bin/grep -c '^ok .*app.git')" 1 "deduped"
+  local st=$(yuppssh-cache status 2>&1)
+  kill_gitcache
+  [[ $st == *"git cache: up, 127.0.0.1:$YUPPSSH_GIT_PORT"* && $st == *"local/app  fetched 20"* && $st == *"local/lib  fetched 20"* ]] || fail "status: $st"
+  out=$(YUPPSSH_GIT_MIRRORS=file://$up/ yuppssh-cache git https://other.example/x.git 2>&1); rc=$?
+  kill_gitcache
+  assert_eq $rc 1 "unknown rc"
+  [[ $out == *"skip  https://other.example/x.git (not under YUPPSSH_GIT_MIRRORS)"* ]] || fail "unknown: $out"
+}
+
+test_cache_git_and_image_need_their_variables() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local err
+  err=$(yuppssh-cache git x 2>&1); assert_eq $? 1 "git rc"
+  [[ $err == *"YUPPSSH_GIT_MIRRORS is empty"* ]] || fail "git: $err"
+  err=$(yuppssh-cache image r.example/x 2>&1); assert_eq $? 1 "image rc"
+  [[ $err == *"YUPPSSH_REGISTRIES is empty"* ]] || fail "image: $err"
+  err=$(YUPPSSH_REGISTRIES=a.example.io yuppssh-cache image b.example.io/x 2>&1); assert_eq $? 1 "foreign rc"
+  [[ $err == *"b.example.io/x is not on a registry in YUPPSSH_REGISTRIES"* ]] || fail "foreign: $err"
+  yuppssh-cache bogus 2>/dev/null; assert_eq $? 2 "bad command"
+  yuppssh-cache git 2>/dev/null; assert_eq $? 2 "no urls"
+  yuppssh-cache image 2>/dev/null; assert_eq $? 2 "no refs"
+}
+
+test_cache_status_when_down() {
+  load_conf --no-stubs
+  stub_cache_tools
+  local out=$(YUPPSSH_REGISTRIES=a.example.io YUPPSSH_GIT_MIRRORS='git@g.example:' yuppssh-cache 2>&1)
+  [[ $out == *"registry cache: down, 127.0.0.1:5443, for a.example.io, -"* ]] || fail "registry: $out"
+  [[ $out == *"git cache: down, 127.0.0.1:5052, for git@g.example:, -"* ]] || fail "git: $out"
+}
+
+# Push a two-platform image index to the plain-http upstream zot at PORT as
+# NAME:TAG; prints nothing.
+push_test_image() {
+  python3 - $1 $2 $3 <<'EOF'
+import hashlib, http.client, json, sys
+port, name, tag = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+def put(path, data, ctype):
+    c = http.client.HTTPConnection("127.0.0.1", port)
+    c.request("PUT", path, body=data, headers={"Content-Type": ctype})
+    r = c.getresponse(); r.read()
+    assert r.status in (201, 202), (path, r.status)
+def blob(data):
+    d = "sha256:" + hashlib.sha256(data).hexdigest()
+    c = http.client.HTTPConnection("127.0.0.1", port)
+    c.request("POST", "/v2/%s/blobs/uploads/?digest=%s" % (name, d), body=data, headers={"Content-Type": "application/octet-stream"})
+    r = c.getresponse(); r.read()
+    assert r.status in (201, 202), r.status
+    if r.status == 202:
+        loc = r.getheader("Location")
+        c = http.client.HTTPConnection("127.0.0.1", port)
+        c.request("PUT", loc + ("&" if "?" in loc else "?") + "digest=" + d, body=data, headers={"Content-Type": "application/octet-stream"})
+        r = c.getresponse(); r.read(); assert r.status == 201, r.status
+    return {"digest": d, "size": len(data)}
+M = "application/vnd.oci.image.manifest.v1+json"
+descs = []
+for arch in ("amd64", "arm64"):
+    cfg = blob(json.dumps({"architecture": arch, "os": "linux", "rootfs": {"type": "layers", "diff_ids": []}}).encode())
+    cfg["mediaType"] = "application/vnd.oci.image.config.v1+json"
+    lay = blob(("layer " + arch).encode() * 100)
+    lay["mediaType"] = "application/vnd.oci.image.layer.v1.tar"
+    m = json.dumps({"schemaVersion": 2, "mediaType": M, "config": cfg, "layers": [lay]}).encode()
+    put("/v2/%s/manifests/%s" % (name, hashlib.sha256(m).hexdigest().join(["sha256:", ""])), m, M)
+    descs.append({"mediaType": M, "digest": "sha256:" + hashlib.sha256(m).hexdigest(), "size": len(m), "platform": {"os": "linux", "architecture": arch}})
+idx = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": descs}).encode()
+put("/v2/%s/manifests/%s" % (name, tag), idx, "application/vnd.oci.image.index.v1+json")
+EOF
+}
+
+test_cache_image_pulls_index_manifests_and_blobs_through_tls_zot() {
+  [[ -x $REAL_ZOT && -x /usr/bin/curl && -x /usr/bin/python3 && -x /usr/bin/openssl ]] || { print -u2 "    (skipped: no zot, curl, python3 or openssl)"; return 0 }
+  load_conf --no-stubs
+  stub_cache_tools
+  local base=$SANDBOX/data/yuppssh up=$(free_port) cp=$(free_port) n
+  /bin/mkdir -p $SANDBOX/upstream
+  print -r -- '{"distSpecVersion":"1.1.1","storage":{"rootDirectory":"'$SANDBOX'/upstream"},"http":{"address":"127.0.0.1","port":"'$up'"},"log":{"level":"error"}}' >| $SANDBOX/upstream.json
+  $REAL_ZOT serve $SANDBOX/upstream.json </dev/null >/dev/null 2>&1 &!
+  local upid=$!
+  for n in {1..50}; do /usr/bin/curl -sf http://127.0.0.1:$up/v2/ >/dev/null && break; /bin/sleep 0.1; done
+  push_test_image $up team/app 1.0 || { kill $upid; fail "push" }
+  _zc_yuppssh_registry_ca $base reg.example.io
+  /bin/mkdir -p $base/registry
+  _zc_yuppssh_registry_config $base/registry $cp reg.example.io |
+    /usr/bin/sed 's|https://reg.example.io|http://127.0.0.1:'$up'|; s|"tlsVerify": true|"tlsVerify": false|; /credentialsFile/d' >| $base/registry/zot.json
+  $REAL_ZOT serve $base/registry/zot.json </dev/null >/dev/null 2>&1 &!
+  local cpid=$!
+  for n in {1..50}; do /usr/bin/curl -sf --cacert $base/ca/ca.crt --resolve reg.example.io:$cp:127.0.0.1 https://reg.example.io:$cp/v2/ >/dev/null && break; /bin/sleep 0.1; done
+  export YUPPSSH_REGISTRIES=reg.example.io
+  function _zc_yuppssh_registry() { REPLY=$cp }
+  local out rc
+  out=$(yuppssh-cache image --platform linux/arm64 reg.example.io/team/app:1.0 2>&1); rc=$?
+  local cat=$(/usr/bin/curl -s --cacert $base/ca/ca.crt --resolve reg.example.io:$cp:127.0.0.1 https://reg.example.io:$cp/v2/_catalog)
+  local st=$(XDG_RUNTIME_DIR=$SANDBOX; _zc_yuppssh_cache_status 2>&1)
+  local out2 rc2
+  out2=$(yuppssh-cache image reg.example.io/team/app:1.0 reg.example.io/team/missing 2>&1); rc2=$?
+  kill $cpid $upid
+  assert_eq $rc 0 "rc: $out"
+  [[ $out == *"team/app:1.0"* && $out == *"linux/arm64"* && $out != *"linux/amd64"* ]] || fail "platform filter: $out"
+  assert_eq "$(print -r -- $out | /usr/bin/grep -c '^ *ok ')" 2 "config + layer: $out"
+  [[ $out != *FAIL* ]] || fail "failure: $out"
+  [[ $cat == *team/app* ]] || fail "not cached: $cat"
+  assert_eq $rc2 1 "missing image rc"
+  [[ $out2 == *"linux/amd64"* && $out2 == *"FAIL manifest"* ]] || fail "all platforms and a failure: $out2"
+}
+
 run_all

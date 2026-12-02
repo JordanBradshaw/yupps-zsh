@@ -1974,3 +1974,201 @@ function yuppssh-video() {
             command python3 $_zc_remote_bin/zc-udp-payload $port | command $player
     fi
 }
+
+##? _zc_yuppssh_cache_resolve BASE REL - print REL (a submodule URL) resolved against the superproject URL BASE like git does: each ../ drops BASE's last path component, ./ adds nothing; anything else is printed as is
+function _zc_yuppssh_cache_resolve() {
+    emulate -L zsh
+    local base=${1%/} rel=$2 head rpath
+    if [[ $rel != (./|../)* ]]; then
+        print -r -- $rel
+        return 0
+    fi
+    if [[ $base == *://* ]]; then
+        head=${base%%://*}://${${base#*://}%%/*}
+        rpath=${${base#*://}#*/}
+        [[ ${base#*://} == */* ]] || rpath=
+        head+=/
+    elif [[ $base == *:* ]]; then
+        head=${base%%:*}:
+        rpath=${base#*:}
+    else
+        return 1
+    fi
+    local -a parts=(${(s:/:)rpath})
+    while [[ $rel == (./|../)* ]]; do
+        if [[ $rel == ../* ]]; then
+            (( $#parts )) && parts[-1]=()
+            rel=${rel#../}
+        else
+            rel=${rel#./}
+        fi
+    done
+    print -r -- $head${(j:/:)parts}${parts:+/}$rel
+}
+
+##? _zc_yuppssh_cache_git PORT URL... - mirror each URL (under a YUPPSSH_GIT_MIRRORS prefix) and, recursively, the submodules named in .gitmodules on every branch, through the git cache on 127.0.0.1:PORT; prints each repository and its result; fails if one did not mirror
+function _zc_yuppssh_cache_git() {
+    emulate -L zsh
+    local port=$1 url key rpath up line ref blob sub name code
+    local mdir=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/git bad=0 reply_file
+    reply_file=$(command mktemp) || return 1
+    local -a queue=("${@[2,-1]}") mirrors=(${=YUPPSSH_GIT_MIRRORS}) lines
+    local -A seen blobs
+    while (( $#queue )); do
+        url=$queue[1]
+        queue[1]=()
+        lines=(${(f)"$(command python3 $_zc_remote_bin/zc-git-cache --map $url $mirrors 2>/dev/null)"})
+        key= rpath=
+        for line in $lines; do
+            [[ $line == key=* ]] && key=${line#key=}
+            [[ $line == path=* ]] && rpath=${line#path=}
+        done
+        if [[ -z $key || -z $rpath ]]; then
+            print -r -- "skip  $url (not under YUPPSSH_GIT_MIRRORS)"
+            bad=1
+            continue
+        fi
+        (( ${+seen[$key/$rpath]} )) && continue
+        seen[$key/$rpath]=1
+        code=$(command curl -sS -o $reply_file -w '%{http_code}' \
+            "http://127.0.0.1:$port/$key/$rpath/info/refs?service=git-upload-pack" 2>&1)
+        if [[ $code != 200 ]]; then
+            print -r -- "FAIL  $url: HTTP $code $(command head -c 200 $reply_file 2>/dev/null)"
+            bad=1
+            command rm -f -- $reply_file
+            continue
+        fi
+        command rm -f -- $reply_file
+        print -r -- "ok    $url"
+        for ref in ${(f)"$(command git -C $mdir/$key/$rpath.git for-each-ref --format='%(refname)' refs/heads 2>/dev/null)"}; do
+            blob=$(command git -C $mdir/$key/$rpath.git rev-parse -q --verify "$ref:.gitmodules" 2>/dev/null) || continue
+            (( ${+blobs["$url $blob"]} )) && continue
+            blobs["$url $blob"]=1
+            for line in ${(f)"$(command git -C $mdir/$key/$rpath.git config --blob $blob --get-regexp '^submodule\..*\.url$' 2>/dev/null)"}; do
+                sub=${line##* }
+                sub=$(_zc_yuppssh_cache_resolve $url $sub) || continue
+                queue+=($sub)
+            done
+        done
+    done
+    command rm -f -- $reply_file
+    return bad
+}
+
+##? _zc_yuppssh_cache_dir_size DIR - print DIR's disk use (du -sh), or - if it is missing
+function _zc_yuppssh_cache_dir_size() {
+    emulate -L zsh
+    [[ -d $1 ]] || { print -r -- -; return }
+    print -r -- ${$(command du -sh -- $1 2>/dev/null)%%[[:space:]]*}
+}
+
+##? _zc_yuppssh_cache_status - print whether the registry and git caches run, their ports, what they hold and its size
+function _zc_yuppssh_cache_status() {
+    emulate -L zsh
+    zmodload -F zsh/stat b:zstat 2>/dev/null
+    zmodload -F zsh/datetime b:strftime 2>/dev/null
+    local base=${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh rt=${XDG_RUNTIME_DIR:-/tmp} pid port token state
+    local ca=$base/ca/ca.crt
+    local -a hosts=(${=YUPPSSH_REGISTRIES}) mirrors=(${=YUPPSSH_GIT_MIRRORS})
+    state=down
+    port=${YUPPSSH_REGISTRY_PORT:-5443}
+    if pid=$(_zc_yuppssh_pid $rt/yuppssh-registry.pid) && _zc_yuppssh_is_zot $pid $base/registry/zot.json $rt/yuppssh-registry.start; then
+        state=up
+        { port=$(<$rt/yuppssh-registry.port) } 2>/dev/null
+    fi
+    print -r -- "registry cache: $state, 127.0.0.1:$port${hosts:+, for ${(j:, :)hosts}}, $(_zc_yuppssh_cache_dir_size $base/registry/zot)"
+    if [[ $state == up && -f $ca ]] && (( ${+commands[python3]} )); then
+        local out
+        out=$(command python3 $_zc_remote_bin/zc-registry-prefetch --port $port --cacert $ca --server ${hosts[1]:-localhost} --list 2>&1) &&
+            [[ -n $out ]] && print -r -- "${(F)${(f)out}/#/  }"
+    fi
+    state=down
+    port=${YUPPSSH_GIT_PORT:-5052}
+    local d
+    if _zc_yuppssh_rundir && pid=$(_zc_yuppssh_pid $REPLY/yuppssh-git-cache.pid) && _zc_yuppssh_is_gitcache $pid $REPLY/yuppssh-git-cache.start; then
+        { port=$(<$REPLY/yuppssh-git-cache.port); token=$(<$REPLY/yuppssh-git-cache.token) } 2>/dev/null
+        _zc_yuppssh_gitcache_healthy $port $pid $token && state=up
+    fi
+    print -r -- "git cache: $state, 127.0.0.1:$port${mirrors:+, for ${(j:, :)mirrors}}, $(_zc_yuppssh_cache_dir_size $base/git)"
+    local -a repos=($base/git/*/**/*.git(/N))
+    local t
+    for d in $repos; do
+        [[ -d $d/objects ]] || continue
+        t=$(zstat +mtime $d/FETCH_HEAD 2>/dev/null) || t=$(zstat +mtime $d/HEAD 2>/dev/null) || t=
+        print -r -- "  ${${d#$base/git/}%.git}  fetched ${${t:+$(strftime '%Y-%m-%d %H:%M' $t)}:-never}"
+    done
+}
+
+##? yuppssh-cache [status | git URL... | image [--platform OS/ARCH] REF...] - fill (or show) the offline caches yuppssh-proxy-shell serves
+##? status  (default) whether the registry and git caches run, their ports,
+##?         the repositories and images they hold, last fetch times, disk use
+##? git URL...  mirror each repository and, from .gitmodules on every branch,
+##?         its submodules (relative URLs resolved like git), through the git
+##?         cache; URL must be under a YUPPSSH_GIT_MIRRORS prefix
+##? image REF...  pull each image through the registry cache so it works
+##?         offline: the index, every platform's manifest, config and layers;
+##?         REF is HOST/REPO[:TAG|@DIGEST] (tag latest) with HOST in
+##?         YUPPSSH_REGISTRIES; --platform linux/arm64 limits the platforms
+##? Starts the cache it needs if it is not running (as yuppssh-proxy-shell does).
+function yuppssh-cache() {
+    emulate -L zsh
+    [[ $1 == (-h|--help) ]] && { _zc_yuppssh_notes $0; return 0 }
+    local usage='usage: yuppssh-cache [status | git URL... | image [--platform OS/ARCH] REF...]'
+    local cmd=${1:-status}
+    (( $# )) && shift
+    case $cmd in
+    status)
+        (( ! $# )) || { print -u2 -r -- $usage; return 2 }
+        _zc_yuppssh_cache_status
+        ;;
+    git)
+        (( $# )) || { print -u2 -r -- $usage; return 2 }
+        if [[ -z ${YUPPSSH_GIT_MIRRORS//[[:space:]]/} ]]; then
+            print -u2 "$0: YUPPSSH_GIT_MIRRORS is empty (space-separated URL prefixes of the git server)"
+            return 1
+        fi
+        local u
+        for u in "$@"; do
+            [[ $u == -* ]] && { print -u2 -r -- $usage; return 2 }
+        done
+        (( ${+commands[curl]} )) || { print -u2 "$0: curl not found"; return 127 }
+        _zc_yuppssh_gitcache $0 || return 1
+        _zc_yuppssh_cache_git $REPLY "$@"
+        ;;
+    image)
+        local -A opts
+        zparseopts -D -F -A opts -platform: 2>/dev/null || { print -u2 -r -- $usage; return 2 }
+        (( $# )) || { print -u2 -r -- $usage; return 2 }
+        if [[ -z ${YUPPSSH_REGISTRIES//[[:space:]]/} ]]; then
+            print -u2 "$0: YUPPSSH_REGISTRIES is empty (space-separated registry host names)"
+            return 1
+        fi
+        (( ${+commands[python3]} )) || { print -u2 "$0: python3 not found"; return 127 }
+        local -a hosts=(${=YUPPSSH_REGISTRIES}) refs
+        local r h ok
+        for r in "$@"; do
+            ok=
+            for h in $hosts; do
+                if [[ $r == $h/?* ]]; then
+                    refs+=(${r#$h/}) ok=1
+                    break
+                fi
+            done
+            if [[ -z $ok ]]; then
+                print -u2 -r -- "$0: $r is not on a registry in YUPPSSH_REGISTRIES"
+                return 1
+            fi
+        done
+        _zc_yuppssh_registry $0 || return 1
+        local -a plat
+        [[ -n ${opts[--platform]#=} ]] && plat=(--platform ${opts[--platform]#=})
+        command python3 $_zc_remote_bin/zc-registry-prefetch --port $REPLY \
+            --cacert ${XDG_DATA_HOME:-$HOME/.local/share}/yuppssh/ca/ca.crt --server $hosts[1] \
+            $plat $refs
+        ;;
+    *)
+        print -u2 -r -- $usage
+        return 2
+        ;;
+    esac
+}
