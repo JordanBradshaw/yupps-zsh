@@ -361,6 +361,9 @@ test_chunked_strict() {
   assert_eq $(http_status_raw "${h}Transfer-Encoding: gzip, chunked\r\n\r\n") 501 other-te
   assert_eq $(http_status_raw "${h}${te}Transfer-Encoding: gzip\r\n\r\n0\r\n\r\n") 501 te-chunked-then-gzip
   assert_eq $(http_status_raw "${h}Transfer-Encoding: gzip\r\n${te}\r\n0\r\n\r\n") 501 te-gzip-then-chunked
+  local padded=$(http_status_raw "${h}Content-Length: $(printf '0%.0s' {1..5000})5\r\n\r\nhello")
+  [[ $padded == (none|400|413|501) ]] && fail "zero-padded Content-Length 5 not handled normally: $padded"
+  assert_eq $(http_status_raw "${h}Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello") 400 duplicate-content-length
   assert_eq $(http_status_raw "${h}Content-Length: $(printf '1%.0s' {1..5000})\r\n\r\n") 413 huge-content-length
   local bws=$(http_status_raw "${h}${te}\r\n4 ;ext\r\nabcd\r\n0\r\n\r\n")
   [[ $bws == (400|413|501|none) ]] && fail "BWS before chunk extension rejected: $bws"

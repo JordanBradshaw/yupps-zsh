@@ -353,7 +353,11 @@ def make_handler(cache):
             """Read the request body in bounded slices into a temp file."""
             tes = self.headers.get_all("Transfer-Encoding")
             te = ",".join(tes) if tes else None
-            cl = self.headers.get("Content-Length")
+            cls = self.headers.get_all("Content-Length") or []
+            if len(cls) > 1:
+                raise BodyError(400, "multiple Content-Length fields")
+            cl = cls[0] if cls else None
+            length = 0
             if te is not None:
                 if cl is not None:
                     raise BodyError(400, "both Transfer-Encoding and Content-Length")
@@ -363,7 +367,10 @@ def make_handler(cache):
                 if not re.fullmatch(r"[0-9]+", cl.strip()):
                     raise BodyError(400, "bad Content-Length")
                 digits = cl.strip().lstrip("0")
-                if len(digits) > len(str(MAX_BODY)) or int(digits or 0) > MAX_BODY:
+                if len(digits) > len(str(MAX_BODY)):
+                    raise BodyError(413, "request body too large")
+                length = int(digits or 0)
+                if length > MAX_BODY:
                     raise BodyError(413, "request body too large")
             f = tempfile.TemporaryFile()
             try:
@@ -391,7 +398,7 @@ def make_handler(cache):
                         if self.rfile.read(2) != b"\r\n":
                             raise BodyError(400, "bad chunk framing")
                 elif cl is not None:
-                    self.copy(f, int(cl))
+                    self.copy(f, length)
                 f.seek(0)
                 return f
             except BaseException:
