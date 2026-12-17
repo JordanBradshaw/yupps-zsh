@@ -374,6 +374,109 @@ fi
 
 
 # -------------------------------------------------------------------
+# lsusb -> cyme, ps -> procs, top -> btm, watch -> viddy, sysctl -> systeroid
+#
+# Functions, so scripts and `sudo` still get the real tools. Each one runs
+# the modern tool only when it does the same job, else the real command:
+#   lsusb  bare, or -v -t -s X -d X -D X (cyme --lsusb)
+#   ps     bare only (procs shares no flags with ps)
+#   top    bare only
+#   watch  options viddy shares (-n X -d -t -x -p -b and long forms)
+#   sysctl systeroid, except --system and -f
+# -------------------------------------------------------------------
+if (( ${+commands[cyme]} )); then
+    unalias lsusb 2>/dev/null
+    ##? lsusb [ARGS...] - cyme; with -v -t -s -d -D it keeps lsusb's output format (cyme --lsusb); other options go to real lsusb
+    function lsusb() {
+        emulate -L zsh
+        if (( ! $# )); then
+            command cyme
+            return
+        fi
+        local -a rest=("$@")
+        local arg
+        while (( $#rest )); do
+            arg=$rest[1]
+            shift rest
+            case $arg in
+                -v|-t) ;;
+                -s|-d|-D) (( $#rest )) && shift rest || { command lsusb "$@"; return } ;;
+                *) command lsusb "$@"; return ;;
+            esac
+        done
+        command cyme --lsusb "$@"
+    }
+fi
+
+if (( ${+commands[procs]} )); then
+    unalias ps 2>/dev/null
+    ##? ps [ARGS...] - procs when bare; ps's own flags go to real ps
+    function ps() {
+        if (( $# )); then
+            command ps "$@"
+        else
+            command procs
+        fi
+    }
+fi
+
+if (( ${+commands[btm]} )); then
+    unalias top 2>/dev/null
+    ##? top [ARGS...] - btm when bare; top's own flags go to real top
+    function top() {
+        if (( $# )); then
+            command top "$@"
+        else
+            command btm
+        fi
+    }
+fi
+
+if (( ${+commands[viddy]} )); then
+    unalias watch 2>/dev/null
+    ##? watch [OPTIONS] COMMAND... - viddy when the options are -n X -d -t -x -p -b (or long forms); anything else goes to real watch
+    function watch() {
+        emulate -L zsh
+        local -a rest=("$@")
+        local arg
+        (( $# )) || { command watch; return }
+        while (( $#rest )); do
+            arg=$rest[1]
+            case $arg in
+                --) break ;;
+                -n|--interval) (( $#rest > 1 )) || { command watch "$@"; return }; shift rest ;;
+                -d|-t|-x|-p|-b|--differences|--no-title|--exec|--precise|--beep) ;;
+                --interval=*) ;;
+                -*) command watch "$@"; return ;;
+                *) break ;;
+            esac
+            shift rest
+        done
+        command viddy "$@"
+    }
+fi
+
+if (( ${+commands[systeroid]} )); then
+    unalias sysctl 2>/dev/null
+    ##? sysctl [ARGS...] - systeroid (no pager when piped); --system and -f go to real sysctl
+    function sysctl() {
+        emulate -L zsh
+        local arg
+        for arg in "$@"; do
+            case $arg in
+                --system|-f|--) command sysctl "$@"; return ;;
+            esac
+        done
+        if [[ -t 1 ]]; then
+            command systeroid "$@"
+        else
+            command systeroid -P "$@"
+        fi
+    }
+fi
+
+
+# -------------------------------------------------------------------
 # apt -> nala where nala does exactly what apt would, else apt with extra
 # options (see bin/zc-apt)
 #

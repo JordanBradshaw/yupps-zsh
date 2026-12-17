@@ -494,5 +494,103 @@ test_htop_falls_back_to_btm() {
 }
 
 # ---------------------------------------------------------------------------
+# lsusb/ps/top/watch/sysctl: the modern tool where it can do the same job,
+# else the real one
+# ---------------------------------------------------------------------------
+
+test_lsusb_bare_uses_cyme() {
+  load_conf cyme lsusb
+  assert_eq "$(lsusb)" "cyme"
+}
+
+test_lsusb_compatible_flags_use_cyme_lsusb() {
+  load_conf cyme lsusb
+  assert_eq "$(lsusb -v)" "cyme --lsusb -v"
+  assert_eq "$(lsusb -t)" "cyme --lsusb -t"
+  assert_eq "$(lsusb -d 1d6b:0002)" "cyme --lsusb -d 1d6b:0002"
+  assert_eq "$(lsusb -s 1:2 -v)" "cyme --lsusb -s 1:2 -v"
+}
+
+test_lsusb_other_flags_use_real() {
+  load_conf cyme lsusb
+  assert_eq "$(lsusb -V)" "lsusb -V"
+  assert_eq "$(lsusb -D /dev/bus/usb/001/002 -x)" "lsusb -D /dev/bus/usb/001/002 -x"
+}
+
+test_lsusb_without_cyme_is_real() {
+  load_conf lsusb
+  (( ! $+functions[lsusb] )) || fail "lsusb wrapper defined"
+}
+
+test_ps_bare_uses_procs_args_use_real() {
+  load_conf procs ps
+  assert_eq "$(ps)" "procs"
+  assert_eq "$(ps aux)" "ps aux"
+  assert_eq "$(ps -ef)" "ps -ef"
+}
+
+test_ps_without_procs_is_real() {
+  load_conf ps
+  (( ! $+functions[ps] )) || fail "ps wrapper defined"
+}
+
+test_top_bare_uses_btm_args_use_real() {
+  load_conf btm top
+  assert_eq "$(top)" "btm"
+  assert_eq "$(top -b -n1)" "top -b -n1"
+}
+
+test_top_without_btm_is_real() {
+  load_conf top
+  (( ! $+functions[top] )) || fail "top wrapper defined"
+}
+
+test_watch_compatible_options_use_viddy() {
+  load_conf viddy watch
+  assert_eq "$(watch ls -l)" "viddy ls -l"
+  assert_eq "$(watch -n 0.5 -d date)" "viddy -n 0.5 -d date"
+  assert_eq "$(watch --interval 1 --differences -t ls)" "viddy --interval 1 --differences -t ls"
+  assert_eq "$(watch -n 1 -- ls -n)" "viddy -n 1 -- ls -n"
+}
+
+# The command's own options come after the command word.
+test_watch_options_after_the_command_are_the_commands() {
+  load_conf viddy watch
+  assert_eq "$(watch ls -g)" "viddy ls -g"
+}
+
+test_watch_other_options_use_real() {
+  load_conf viddy watch
+  assert_eq "$(watch -g ls)" "watch -g ls"
+  assert_eq "$(watch -c ls)" "watch -c ls"
+  assert_eq "$(watch -dn1 ls)" "watch -dn1 ls"
+  assert_eq "$(watch)" "watch"
+}
+
+test_watch_without_viddy_is_real() {
+  load_conf watch
+  (( ! $+functions[watch] )) || fail "watch wrapper defined"
+}
+
+test_sysctl_uses_systeroid() {
+  load_conf systeroid sysctl
+  # Output here is not a terminal, so the pager is off.
+  assert_eq "$(sysctl -a)" "systeroid -P -a"
+  assert_eq "$(sysctl -n kernel.hostname)" "systeroid -P -n kernel.hostname"
+  assert_eq "$(sysctl -w vm.swappiness=10)" "systeroid -P -w vm.swappiness=10"
+}
+
+test_sysctl_incompatible_options_use_real() {
+  load_conf systeroid sysctl
+  assert_eq "$(sysctl --system)" "sysctl --system"
+  assert_eq "$(sysctl -f /etc/sysctl.conf)" "sysctl -f /etc/sysctl.conf"
+}
+
+test_sysctl_without_systeroid_is_real() {
+  load_conf sysctl
+  (( ! $+functions[sysctl] )) || fail "sysctl wrapper defined"
+}
+
+# ---------------------------------------------------------------------------
 
 run_all
