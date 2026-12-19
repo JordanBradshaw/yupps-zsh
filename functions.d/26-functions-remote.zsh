@@ -406,6 +406,7 @@ function yuppssh-browser() {
         print "yuppssh-browser: reusing the tunnel on 127.0.0.1:$port"
     else
         command ssh -fN -M -S $sock -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
             -D 127.0.0.1:$port ${opts[-i]:+-i} ${opts[-i]} "$@" $host || {
             print -u2 "yuppssh-browser: tunnel to $host failed"
             return 1
@@ -429,7 +430,19 @@ function yuppssh-browser() {
         command $browser --user-data-dir=$dir \
             --proxy-server=socks5://127.0.0.1:$port \
             --no-first-run --new-window
-        (( owner )) && command ssh -S $sock -O exit yuppssh-browser
+        if (( owner )); then
+            # A browser already running on this profile takes the window and
+            # the launcher exits at once; its SingletonLock names it as
+            # HOST-PID. Keep the tunnel until that browser exits.
+            local -a lock
+            zmodload -F zsh/stat b:zstat
+            if zstat -L -A lock +link $dir/SingletonLock 2>/dev/null &&
+                [[ ${(L)lock[1]%-*} == ${(L)HOST} && ${lock[1]##*-} == <1-> ]]; then
+                zmodload zsh/zselect
+                while kill -0 ${lock[1]##*-} 2>/dev/null; do zselect -t 100; done
+            fi
+            command ssh -S $sock -O exit yuppssh-browser
+        fi
     } </dev/null >/dev/null 2>&1 &!
 }
 

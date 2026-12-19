@@ -426,6 +426,9 @@ esac'
     stub_cmd $b "echo \"$b \$*\" >> $SANDBOX/browser.log"
   done
   export XDG_RUNTIME_DIR=$SANDBOX
+  # Default profiles are in the real /tmp, where a browser of the user's would
+  # hold the tunnel open. Their locks name this host, so use another name.
+  HOST=yupps-test-host
 }
 
 # wait_line FILE PATTERN: wait up to 2s for a line of FILE matching PATTERN.
@@ -445,11 +448,45 @@ test_ssh_browser_tunnel_then_browser_then_close() {
   yuppssh-browser root@10.0.0.5 -i key >/dev/null || fail "failed"
   local sock=$SANDBOX/yuppssh-browser-1080.sock
   assert_eq "${${(f)"$(<$SANDBOX/ssh.log)"}[2]}" \
-    "-fN -M -S $sock -o ExitOnForwardFailure=yes -D 127.0.0.1:1080 -i key root@10.0.0.5" tunnel
+    "-fN -M -S $sock -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -D 127.0.0.1:1080 -i key root@10.0.0.5" tunnel
   wait_line $SANDBOX/browser.log '*' || fail "browser not started"
   assert_eq "$(<$SANDBOX/browser.log)" \
     "google-chrome-stable --user-data-dir=/tmp/chromium-ssh-proxy-1080 --proxy-server=socks5://127.0.0.1:1080 --no-first-run --new-window" browser
   wait_line $SANDBOX/ssh.log "-S $sock -O exit *" || fail "tunnel not closed after the browser"
+}
+
+# A browser already running on the profile (its SingletonLock is HOST-PID) gets
+# the new window, and the launcher exits at once: the tunnel stays up until
+# that browser exits.
+test_ssh_browser_waits_for_browser_already_on_profile() {
+  stub_ssh_browser chromium
+  zmodload zsh/zselect
+  mkdir -p $SANDBOX/prof
+  /bin/sleep 30 &
+  local pid=$!
+  ln -s "$HOST-$pid" $SANDBOX/prof/SingletonLock
+  load_conf --no-stubs
+  yuppssh-browser -d $SANDBOX/prof host >/dev/null || fail "failed"
+  wait_line $SANDBOX/browser.log '*' || fail "browser not started"
+  zselect -t 50
+  [[ $(<$SANDBOX/ssh.log) != *"-O exit"* ]] || fail "closed the tunnel while the browser runs"
+  kill $pid; wait $pid 2>/dev/null
+  wait_line $SANDBOX/ssh.log '* -O exit *' || fail "tunnel not closed after the browser"
+}
+
+# A lock from another machine (a shared profile dir) names a PID that means
+# nothing here: the tunnel closes with the launcher.
+test_ssh_browser_ignores_lock_from_other_host() {
+  stub_ssh_browser chromium
+  mkdir -p $SANDBOX/prof
+  /bin/sleep 30 &
+  local pid=$!
+  ln -s "not-$HOST-$pid" $SANDBOX/prof/SingletonLock
+  load_conf --no-stubs
+  yuppssh-browser -d $SANDBOX/prof host >/dev/null || fail "failed"
+  wait_line $SANDBOX/ssh.log '* -O exit *' || fail "tunnel not closed after the launcher"
+  kill $pid; wait $pid 2>/dev/null
+  return 0
 }
 
 test_ssh_browser_port_dir_and_browser_options() {
